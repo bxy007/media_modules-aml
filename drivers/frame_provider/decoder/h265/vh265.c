@@ -12103,8 +12103,16 @@ static unsigned long run_ready(struct vdec_s *vdec, unsigned long mask)
 			   (int)(get_jiffies_64() - hevc->sc_start_time) * 1000 / HZ);
 	}
 
-	if (vdec_stream_based(vdec) && (hevc->init_flag == 0) && pre_decode_buf_level != 0) {
+	/* A dual-layer retry restores an entire picture, so starting with only
+	 * a PTS record can still leave the EL NAL incomplete.  Keep enough
+	 * actual input ahead of both layers; EOS must be allowed to drain.
+	 */
+	if (vdec_stream_based(vdec) &&
+	    ((vdec_dual(vdec) && !vdec->input.eos) ||
+	     (!vdec_dual(vdec) && hevc->init_flag == 0 && pre_decode_buf_level != 0))) {
 		u32 rp, wp, level;
+		u32 prepare_level = vdec_dual(vdec) ?
+			max_t(int, start_decode_buf_level, 8 * SZ_1M) : pre_decode_buf_level;
 
 		rp = STBUF_READ(&vdec->vbuf, get_rp);
 		wp = STBUF_READ(&vdec->vbuf, get_wp);
@@ -12114,7 +12122,7 @@ static unsigned long run_ready(struct vdec_s *vdec, unsigned long mask)
 		else
 			level = wp - rp;
 
-		if (level < pre_decode_buf_level)
+		if (level < prepare_level)
 			return 0;
 	}
 

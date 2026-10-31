@@ -12103,9 +12103,12 @@ static unsigned long run_ready(struct vdec_s *vdec, unsigned long mask)
 			   (int)(get_jiffies_64() - hevc->sc_start_time) * 1000 / HZ);
 	}
 
-	/* A dual-layer retry restores an entire picture, so starting with only
-	 * a PTS record can still leave the EL NAL incomplete.  Keep enough
-	 * actual input ahead of both layers; EOS must be allowed to drain.
+	/* A dual-layer retry restores an entire picture.  A single PTS can be
+	 * checked in before its payload is written, so keep input ahead of both
+	 * layers.  A byte-only reserve stalls low-bitrate scenes even with many
+	 * complete pictures queued.  Allow a bounded PTS lookahead as well, with
+	 * the normal byte floor; the newest (possibly incomplete) AU is then well
+	 * ahead of the picture being decoded.  EOS must still be allowed to drain.
 	 */
 	if (vdec_stream_based(vdec) &&
 	    ((vdec_dual(vdec) && !vdec->input.eos) ||
@@ -12122,8 +12125,17 @@ static unsigned long run_ready(struct vdec_s *vdec, unsigned long mask)
 		else
 			level = wp - rp;
 
-		if (level < prepare_level)
-			return 0;
+		if (level < prepare_level) {
+			const int lookahead = 16;
+			u32 minimum = max_t(int, start_decode_buf_level,
+					    pre_decode_buf_level);
+
+			if (!vdec_dual(vdec) || !vdec->vbuf.use_ptsserv ||
+			    level < minimum ||
+			    pts_get_rec_num_bounded(PTS_TYPE_VIDEO,
+				vdec->input.total_rd_count, lookahead) < lookahead)
+				return 0;
+		}
 	}
 
 #ifdef AGAIN_HAS_THRESHOLD

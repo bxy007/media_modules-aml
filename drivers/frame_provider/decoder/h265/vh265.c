@@ -1398,6 +1398,8 @@ struct hevc_state_s {
 	unsigned char no_switch_dvlayer_count;
 	unsigned char bypass_dvenl_enable;
 	unsigned char bypass_dvenl;
+	bool fel_require_pair;
+	bool fel_pair_started;
 
 	unsigned char start_parser_type;
 
@@ -2108,6 +2110,7 @@ static void hevc_init_stru(struct hevc_state_s *hevc, struct BuffInfo_s *buf_spe
 	hevc->pic_list_init_flag = 0;
 	hevc->use_cma_flag = 0;
 	hevc->decode_idx = 0;
+	hevc->fel_pair_started = false;
 	hevc->slice_idx = 0;
 	hevc->new_pic = 0;
 	hevc->new_tile = 0;
@@ -8546,6 +8549,37 @@ static inline bool hevc_cra_recovery_handle_output(struct hevc_state_s *hevc, st
 	return true;
 }
 
+static bool hevc_fel_preroll_suppress(struct hevc_state_s *hevc,
+				     struct PIC_s *pic)
+{
+	struct vdec_s *vdec = hw_to_vdec(hevc);
+
+	/* Native FEL may resume before the EL's independent random-access point.
+	 * Decode those BL pictures for references, but do not present them with
+	 * FEL reshaping metadata until an actual enhancement picture is attached.
+	 * The player opts in only for known FEL; MEL and ordinary HEVC keep their
+	 * existing output path.  Once paired output starts, normal draining stays
+	 * unchanged, including a final BL picture without EL at EOS.
+	 */
+	if (!hevc->fel_require_pair || !vdec->slave ||
+	    !vdec_stream_based(vdec) || hevc->enable_fence ||
+	    hevc->bypass_dvenl || hevc->fel_pair_started)
+		return false;
+
+	if (pic->dv_enhance_exist) {
+		hevc->fel_pair_started = true;
+		return false;
+	}
+
+	pic->output_ready = 0;
+	pic->show_frame = false;
+	hevc_invalidate_pic_state_cache(hevc);
+	hevc_print(hevc, H265_DEBUG_DV,
+		   "FEL preroll: decoded BL POC %d before paired output\n",
+		   pic->POC);
+	return true;
+}
+
 static bool put_vf_to_display_q(struct hevc_state_s *hevc, struct vframe_s *vf)
 {
 	bool notify_receiver;
@@ -8649,7 +8683,8 @@ static int post_video_frame(struct vdec_s *vdec, struct PIC_s *pic)
 			vf->pts_us64 = hevc->last_pts_us64 + (DUR2PTS(hevc->frame_dur) * 100 / 9);
 
 		hevc->last_pts_us64 = vf->pts_us64;
-		if (hevc_cra_recovery_handle_output(hevc, pic, vf->pts_us64)) {
+		if (hevc_cra_recovery_handle_output(hevc, pic, vf->pts_us64) ||
+		    hevc_fel_preroll_suppress(hevc, pic)) {
 			vf->index = 0xff00 | pic->index;
 			vh265_vf_put(vf, vdec);
 			atomic_add(1, &hevc->vf_get_count);
@@ -12846,6 +12881,9 @@ static int ammvdec_h265_probe(struct platform_device *pdev)
 			hevc->dv_duallayer = config_val;
 		else
 			hevc->dv_duallayer = false;
+
+		if (get_config_int(pdata->config, "hevc_fel_preroll", &config_val) == 0)
+			hevc->fel_require_pair = config_val != 0;
 
 		if (get_config_int(pdata->config, "negative_dv", &config_val) == 0) {
 			hevc->discard_dv_data = config_val;

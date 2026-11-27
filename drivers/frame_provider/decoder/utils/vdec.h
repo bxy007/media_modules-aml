@@ -264,6 +264,8 @@ struct vdec_s {
 	struct vdec_s *slave;
 	struct stream_port_s *port;
 	struct stream_buf_s vbuf;
+	bool owns_vbuf;
+	bool release_stopping;
 	int status;
 	int next_status;
 	int type;
@@ -340,6 +342,7 @@ struct vdec_s {
 	void (*run)(struct vdec_s *vdec, unsigned long mask,
 			void (*callback)(struct vdec_s *, void *), void *);
 	void (*reset)(struct vdec_s *vdec);
+	bool (*pre_unreg_drain)(struct vdec_s *vdec, bool wait_forever);
 	void (*dump_state)(struct vdec_s *vdec);
 	irqreturn_t (*irq_handler)(struct vdec_s *vdec, int irq);
 	irqreturn_t (*threaded_irq_handler)(struct vdec_s *vdec, int irq);
@@ -518,6 +521,9 @@ extern int vdec_disconnect(struct vdec_s *vdec);
 
 /* release vdec structure */
 extern int vdec_destroy(struct vdec_s *vdec);
+
+/* disconnect, drain and unlink dual-layer decoder pair before releasing */
+extern void vdec_prepare_dual_release(struct vdec_s *master, struct vdec_s *slave);
 
 /* reset vdec */
 extern int vdec_reset(struct vdec_s *vdec);

@@ -88,6 +88,7 @@
 #endif
 #include "../../../amvdec_ports/utils/common.h"
 #include "../utils/vdec_feature.h"
+#include <linux/amlogic/media/amdolbyvision/dolby_vision.h>
 
 #define AML
 #include "aom_av1_define.h"
@@ -662,6 +663,17 @@ struct loop_filter_info_n_s;
 struct loopfilter;
 struct segmentation_lf;
 #endif
+struct vav1_l1_item {
+	struct vframe_s *vf;
+	u32 session_id;
+	u64 frame_id;
+	u32 reset_seq;
+	u32 dw_ratio;
+	bool analyze;
+};
+
+#define VAV1_L1_BACKLOG_SKIP_THRESH 4
+
 struct AV1HW_s {
 	AV1Decoder *pbi;
 	union param_u aom_param;
@@ -767,8 +779,22 @@ struct AV1HW_s {
 	u32 used_buf_num;
 	u32 mv_buf_margin;
 	DECLARE_KFIFO(newframe_q, struct vframe_s *, VF_POOL_SIZE);
-	DECLARE_KFIFO(display_q, struct vframe_s *, VF_POOL_SIZE);
+	DECLARE_KFIFO(display_q, struct vframe_s *, VF_POOL_SIZE * 2);
+	spinlock_t display_q_lock;
 	DECLARE_KFIFO(pending_q, struct vframe_s *, VF_POOL_SIZE);
+	DECLARE_KFIFO(l1_q, struct vav1_l1_item, VF_POOL_SIZE * 2);
+	spinlock_t newframe_q_lock;
+	spinlock_t l1_q_lock;
+	struct work_struct l1_work;
+	bool l1_dw_enabled;
+	bool l1_dw_restore;
+	bool vf_publish_closed;
+	atomic_t vf_pub_inflight;
+	wait_queue_head_t vf_pub_wq;
+	u32 l1_dw_ratio;
+	u32 l1_session_id;
+	u64 l1_frame_seq;
+	int orig_double_write_mode;
 	struct vframe_s vfpool[VF_POOL_SIZE];
 	u32 vf_pre_count;
 	u32 vf_get_count;
@@ -1059,66 +1085,23 @@ static u32 get_valid_double_write_mode(struct AV1HW_s *hw)
 	return dw;
 }
 
-static int v4l_parser_get_double_write_mode(struct AV1HW_s *hw)
-{
-	u32 valid_dw_mode = get_valid_double_write_mode(hw);
-	u32 dw;
-	int w, h;
-
-	/* mask for supporting double write value bigger than 0x100 */
-	if (valid_dw_mode & 0xffffff00) {
-		w = hw->frame_width;
-		h = hw->frame_height;
-
-		dw = 0x1; /*1:1*/
-		switch (valid_dw_mode) {
-		case 0x100:
-			if (w > 1920 && h > 1088)
-				dw = 0x4; /*1:2*/
-			break;
-		case 0x200:
-			if (w > 1920 && h > 1088)
-				dw = 0x2; /*1:4*/
-			break;
-		case 0x300:
-			if (w > 1280 && h > 720)
-				dw = 0x4; /*1:2*/
-			break;
-		default:
-			break;
-		}
-		return dw;
-	}
-
-	return valid_dw_mode;
-}
-
-static int get_double_write_mode(struct AV1HW_s *hw)
+static int av1_dw_mode_for_size(struct AV1HW_s *hw, int w, int h)
 {
 	u32 valid_dw_mode = get_valid_double_write_mode(hw) & 0xffff;
 	u32 dw;
-	int w, h;
-	struct AV1_Common_s *cm = &hw->common;
-	struct PIC_BUFFER_CONFIG_s *cur_pic_config;
-
-	if (!cm->cur_frame)
-		return 1;/*no valid frame,*/
-	cur_pic_config = &cm->cur_frame->buf;
-	w = cur_pic_config->y_crop_width;
-	h = cur_pic_config->y_crop_height;
 
 	dw = 0x1; /*1:1*/
 	switch (valid_dw_mode) {
 	case 0x100:
-		if (w * h > 1920 * 1088)
+		if ((u64)w * h > 1920 * 1088)
 			dw = 0x4; /*1:2*/
 		break;
 	case 0x200:
-		if (w * h > 1920 * 1088)
+		if ((u64)w * h > 1920 * 1088)
 			dw = 0x2; /*1:4*/
 		break;
 	case 0x300:
-		if (w * h > 1280 * 768)
+		if ((u64)w * h > 1280 * 768)
 			dw = 0x4; /*1:2*/
 		break;
 	case 0x2000:
@@ -1132,6 +1115,18 @@ static int get_double_write_mode(struct AV1HW_s *hw)
 		break;
 	}
 	return dw;
+}
+
+static int get_double_write_mode(struct AV1HW_s *hw)
+{
+	const struct RefCntBuffer_s *frame = hw->common.cur_frame;
+
+	if (hw->is_used_v4l)
+		return av1_dw_mode_for_size(hw, hw->frame_width, hw->frame_height);
+	if (!frame)
+		return 1;
+	return av1_dw_mode_for_size(hw, frame->buf.y_crop_width,
+				    frame->buf.y_crop_height);
 }
 
 #ifdef OW_TRIPLE_WRITE
@@ -1175,38 +1170,11 @@ static __inline__ bool is_tw_p010(struct AV1HW_s *hw)
 /* for double write buf alloc */
 static int get_double_write_mode_init(struct AV1HW_s *hw)
 {
-	u32 valid_dw_mode = get_valid_double_write_mode(hw);
-	u32 dw;
-	int w = hw->init_pic_w;
-	int h = hw->init_pic_h;
-
-	dw = 0x1; /*1:1*/
-	switch (valid_dw_mode) {
-	case 0x100:
-		if (w > 1920 && h > 1088)
-			dw = 0x4; /*1:2*/
-		break;
-	case 0x200:
-		if (w > 1920 && h > 1088)
-			dw = 0x2; /*1:4*/
-		break;
-	case 0x300:
-		if (w > 1280 && h > 768)
-			dw = 0x4; /*1:2*/
-		break;
-	case 0x2000:
-		if (w > 3840 && h > 2176)
-			dw = 0x4; /*1:2*/
-		else
-			dw = 0x0; /*off*/
-		break;
-	default:
-		dw = valid_dw_mode;
-		break;
-	}
-	return dw;
+	return av1_dw_mode_for_size(hw, hw->init_pic_w, hw->init_pic_h);
 }
 #endif
+
+static struct workqueue_struct *vav1_l1_wq;
 
 static int get_double_write_ratio(struct AV1HW_s *hw,
 	int dw_mode)
@@ -1216,9 +1184,27 @@ static int get_double_write_ratio(struct AV1HW_s *hw,
 	if ((dw_mode_ratio == 2) ||
 			(dw_mode_ratio == 3))
 		ratio = 4;
-	else if (dw_mode_ratio == 4)
+	else if ((dw_mode_ratio == 4) ||
+			(dw_mode_ratio == 5))
 		ratio = 2;
 	return ratio;
+}
+
+static unsigned int av1_dw_stride_alignment(const struct AV1HW_s *hw)
+{
+#ifdef AOM_AV1_NV21
+	return hw->mem_map_mode == CANVAS_BLKMODE_LINEAR ? 32 : 64;
+#else
+	return 64;
+#endif
+}
+
+static unsigned int av1_dw_uv_height(const struct AV1HW_s *hw, unsigned int y_height)
+{
+	unsigned int uv_height = DIV_ROUND_UP(y_height, 2);
+
+	return hw->mem_map_mode == CANVAS_BLKMODE_LINEAR ?
+		uv_height : ALIGN(uv_height, 32);
 }
 
 static int get_double_write_ratio_tw(int dw_mode)
@@ -1830,7 +1816,7 @@ union param_u av1_param;
 
 /*#define DECOMP_HEADR_SURGENT*/
 #ifdef AV1_10B_NV21
-static u32 mem_map_mode = 2  /* 0:linear 1:32x32 2:64x32*/
+static u32 mem_map_mode = 2; /* 0:linear 1:32x32 2:64x32 */
 #else
 static u32 mem_map_mode; /* 0:linear 1:32x32 2:64x32 ; m8baby test1902 */
 #endif
@@ -3017,16 +3003,21 @@ static int v4l_alloc_and_config_pic(struct AV1HW_s *hw,
 #endif
 	hw->m_BUF[i].v4l_ref_buf_addr = (ulong)fb;
 	pic->cma_alloc_addr = fb->m.mem[0].addr;
+	pic->dw_y_adr = 0;
+	pic->dw_u_v_adr = 0;
 	if (fb->num_planes == 1) {
 		hw->m_BUF[i].start_adr = fb->m.mem[0].addr;
 		hw->m_BUF[i].luma_size = fb->m.mem[0].offset;
 		hw->m_BUF[i].size = fb->m.mem[0].size;
+		hw->m_BUF[i].chroma_size = hw->m_BUF[i].size >= hw->m_BUF[i].luma_size ?
+			hw->m_BUF[i].size - hw->m_BUF[i].luma_size : 0;
 		fb->m.mem[0].bytes_used = fb->m.mem[0].size;
 		pic->dw_y_adr = hw->m_BUF[i].start_adr;
 		pic->dw_u_v_adr = pic->dw_y_adr + hw->m_BUF[i].luma_size;
 	} else if (fb->num_planes == 2) {
 		hw->m_BUF[i].start_adr = fb->m.mem[0].addr;
 		hw->m_BUF[i].size = fb->m.mem[0].size;
+		hw->m_BUF[i].luma_size = fb->m.mem[0].size;
 		hw->m_BUF[i].chroma_addr = fb->m.mem[1].addr;
 		hw->m_BUF[i].chroma_size = fb->m.mem[1].size;
 		fb->m.mem[0].bytes_used = fb->m.mem[0].size;
@@ -3040,6 +3031,7 @@ static int v4l_alloc_and_config_pic(struct AV1HW_s *hw,
 		pic->header_adr = hw->m_BUF[i].header_addr;
 
 	pic->BUF_index		= i;
+	pic->double_write_mode	= av1_dw_mode_for_size(hw, pic->y_crop_width, pic->y_crop_height);
 	pic->lcu_total		= lcu_total;
 	pic->mc_canvas_y	= pic->index;
 	pic->mc_canvas_u_v	= pic->index;
@@ -3145,7 +3137,7 @@ static int config_pic(struct AV1HW_s *hw,
 	int mc_buffer_size_h = (mc_buffer_size + 0xffff) >> 16;
 	int mc_buffer_size_u_v = 0;
 	int mc_buffer_size_u_v_h = 0;
-	int dw_uv_size;
+	int dw_uv_size = 0;
 	int dw_mode = get_double_write_mode_init(hw);
 #ifdef OW_TRIPLE_WRITE
 	int tw_mode = get_triple_write_mode(hw);
@@ -3154,12 +3146,11 @@ static int config_pic(struct AV1HW_s *hw,
 	hw->lcu_total = lcu_total;
 
 	if (dw_mode && (dw_mode & 0x20) == 0) {
-		int pic_width_dw = pic_width /
-			get_double_write_ratio(hw, dw_mode);
-		int pic_height_dw = pic_height /
-			get_double_write_ratio(hw, dw_mode);
+		int ratio = get_double_write_ratio(hw, dw_mode);
+		int pic_width_dw = DIV_ROUND_UP(pic_width, ratio);
+		int pic_height_dw = DIV_ROUND_UP(pic_height, ratio);
 
-		int pic_width_64_dw = (pic_width_dw + 63) & (~0x3f);
+		int pic_width_64_dw = ALIGN(pic_width_dw, av1_dw_stride_alignment(hw));
 		int pic_height_32_dw = (pic_height_dw + 31) & (~0x1f);
 		int pic_width_lcu_dw  = (pic_width_64_dw % lcu_size) ?
 					pic_width_64_dw / lcu_size  + 1
@@ -3178,6 +3169,7 @@ static int config_pic(struct AV1HW_s *hw,
 			buf_size += ((mc_buffer_size_u_v_h << 16) * 3);
 		}
 #endif
+		dw_uv_size = mc_buffer_size_u_v_h << (16 + is_dw_p010(hw));
 	}
 #ifdef OW_TRIPLE_WRITE
 	if (tw_mode) {
@@ -3275,7 +3267,6 @@ static int config_pic(struct AV1HW_s *hw,
 		{
 			/*ensure get_pic_by_POC()
 			not get the buffer not decoded*/
-			dw_uv_size = mc_buffer_size_u_v_h << (16 + is_dw_p010(hw));
 			pic_config->BUF_index = i;
 			pic_config->lcu_total = lcu_total;
 
@@ -3284,6 +3275,8 @@ static int config_pic(struct AV1HW_s *hw,
 
 			pic_config->mc_canvas_y = pic_config->index;
 			pic_config->mc_canvas_u_v = pic_config->index;
+			pic_config->dw_y_adr = 0;
+			pic_config->dw_u_v_adr = 0;
 			if (dw_mode & 0x10) {
 				pic_config->dw_y_adr = y_adr;
 				pic_config->dw_u_v_adr = y_adr + (dw_uv_size << 1);
@@ -3432,7 +3425,7 @@ static void init_pic_list(struct AV1HW_s *hw)
 		}
 		pic_config->y_crop_width = hw->init_pic_w;
 		pic_config->y_crop_height = hw->init_pic_h;
-		pic_config->double_write_mode = get_double_write_mode(hw);
+		pic_config->double_write_mode = get_double_write_mode_init(hw);
 #ifdef OW_TRIPLE_WRITE
 		pic_config->triple_write_mode = get_triple_write_mode(hw);
 #endif
@@ -3692,11 +3685,32 @@ static void dump_mv_buffer(struct AV1HW_s *hw, struct PIC_BUFFER_CONFIG_s *pic_c
 
 #endif
 
+/* The Y/UV addresses also describe the split of a native contiguous DW slot. */
+static bool av1_dw_plane_sizes(struct AV1HW_s *hw,
+			       const struct PIC_BUFFER_CONFIG_s *pic,
+			       u32 *y_size, u32 *uv_size)
+{
+	if (!pic->dw_y_adr || !pic->dw_u_v_adr)
+		return false;
+	if (hw->is_used_v4l) {
+		*y_size = hw->m_BUF[pic->index].luma_size;
+		*uv_size = hw->m_BUF[pic->index].chroma_size;
+		return *y_size && *uv_size;
+	}
+	if (pic->dw_u_v_adr <= pic->dw_y_adr)
+		return false;
+	*y_size = pic->dw_u_v_adr - pic->dw_y_adr;
+	*uv_size = *y_size / 2;
+	return *uv_size && (u64)*y_size + *uv_size <= pic->buf_size;
+}
+
 static int config_pic_size(struct AV1HW_s *hw, unsigned short bit_depth)
 {
 	uint32_t data32;
 	struct AV1_Common_s *cm = &hw->common;
 	struct PIC_BUFFER_CONFIG_s *cur_pic_config = &cm->cur_frame->buf;
+	u32 width = cur_pic_config->y_crop_width;
+	u32 height = cur_pic_config->y_crop_height;
 	int losless_comp_header_size, losless_comp_body_size;
 #ifdef AOM_AV1_MMU_DW
 	int losless_comp_header_size_dw, losless_comp_body_size_dw;
@@ -3704,21 +3718,44 @@ static int config_pic_size(struct AV1HW_s *hw, unsigned short bit_depth)
     av1_print(hw, AOM_DEBUG_HW_MORE,
 		"	#### config_pic_size ####, bit_depth = %d\n", bit_depth);
 
-	frame_width = cur_pic_config->y_crop_width;
-	frame_height = cur_pic_config->y_crop_height;
+	WRITE_ONCE(frame_width, width);
+	WRITE_ONCE(frame_height, height);
+	if (is_oversize(width, height) ||
+	    (!hw->is_used_v4l && (width > hw->init_pic_w || height > hw->init_pic_h)) ||
+	    cur_pic_config->index < 0 || cur_pic_config->index >= FRAME_BUFFERS ||
+	    cur_pic_config->BUF_index < 0 || cur_pic_config->BUF_index >= FRAME_BUFFERS)
+		return -EINVAL;
 	cur_pic_config->bit_depth = bit_depth;
 	cur_pic_config->double_write_mode = get_double_write_mode(hw);
+	if (cur_pic_config->double_write_mode &&
+	    !(cur_pic_config->double_write_mode & 0x20)) {
+		int ratio = get_double_write_ratio(hw, cur_pic_config->double_write_mode);
+		u64 stride = ALIGN(DIV_ROUND_UP(width, ratio), av1_dw_stride_alignment(hw));
+		u32 dw_height = ALIGN(DIV_ROUND_UP(height, ratio), 32);
+		u64 required_y = (stride * dw_height) << is_dw_p010(hw);
+		u64 required_uv = (stride * av1_dw_uv_height(hw, dw_height)) << is_dw_p010(hw);
+		u32 y_size, uv_size;
+
+		if (!av1_dw_plane_sizes(hw, cur_pic_config, &y_size, &uv_size) ||
+		    required_y > y_size || required_uv > uv_size) {
+			if (hw->is_used_v4l || !hw->mmu_enable ||
+			    (cur_pic_config->double_write_mode & 0x10))
+				return -EOVERFLOW;
+			/* The existing AFBC path remains usable without linear output. */
+			cur_pic_config->double_write_mode = 0;
+		}
+	}
 
 	/* use fixed maximum size   // 128x128/4/4*3-bits = 384 Bytes
     seg_map_size =
 	((frame_width + 127) >> 7) * ((frame_height + 127) >> 7) * 384 ;
 	*/
 	WRITE_VREG(HEVC_PARSER_PICTURE_SIZE,
-		(frame_height << 16) | frame_width);
+		(height << 16) | width);
 #ifdef DUAL_DECODE
 #else
 	WRITE_VREG(HEVC_ASSIST_PIC_SIZE_FB_READ,
-		(frame_height << 16) | frame_width);
+		(height << 16) | width);
 #endif
 #ifdef AOM_AV1_MMU
 
@@ -3728,24 +3765,21 @@ static int config_pic_size(struct AV1HW_s *hw, unsigned short bit_depth)
 
   //alloc_mmu(&av1_mmumgr_dw, cm->cur_frame->buf.index, frame_width, frame_height,  bit_depth);
     losless_comp_header_size_dw =
-		compute_losless_comp_header_size_dw(frame_width, frame_height);
+		compute_losless_comp_header_size_dw(width, height);
     losless_comp_body_size_dw =
-		compute_losless_comp_body_size_dw(frame_width, frame_height,
+		compute_losless_comp_body_size_dw(width, height,
 			(bit_depth == AOM_BITS_10));
 #endif
 
-    losless_comp_header_size =
-		compute_losless_comp_header_size
-		(frame_width, frame_height);
+    losless_comp_header_size = compute_losless_comp_header_size(width, height);
     losless_comp_body_size =
-		compute_losless_comp_body_size(frame_width,
-		frame_height, (bit_depth == AOM_BITS_10));
+		compute_losless_comp_body_size(width, height, (bit_depth == AOM_BITS_10));
 
 	cur_pic_config->comp_body_size = losless_comp_body_size;
 
 	av1_print(hw, AOM_DEBUG_HW_MORE,
 		"%s: width %d height %d depth %d head_size 0x%x body_size 0x%x\r\n",
-		__func__, frame_width, frame_height, bit_depth,
+		__func__, width, height, bit_depth,
 		losless_comp_header_size, losless_comp_body_size);
 #ifdef LOSLESS_COMPRESS_MODE
 	data32 = READ_VREG(HEVC_SAO_CTRL5);
@@ -3777,7 +3811,7 @@ static int config_pic_size(struct AV1HW_s *hw, unsigned short bit_depth)
 	WRITE_VREG(HEVC_CM_HEADER_LENGTH,
 		losless_comp_header_size);
 
-	if (get_double_write_mode(hw) & 0x10) {
+	if (cur_pic_config->double_write_mode & 0x10) {
 		if (is_dw_p010(hw)) {
 			/* Enable P010 reference read mode for MC */
 			WRITE_VREG(HEVCD_MPP_DECOMP_CTL1,
@@ -4222,7 +4256,10 @@ static void config_sao_hw(struct AV1HW_s *hw, union param_u *params)
 		pic_config->lcu_total*lcu_size*lcu_size/2;
     int32_t mc_buffer_size_u_v_h =
 		(mc_buffer_size_u_v + 0xffff)>>16; //64k alignment
-	int dw_mode = get_double_write_mode(hw);
+	int dw_mode = pic_config->double_write_mode;
+	u32 dw_y_size = 0, dw_uv_size = 0;
+	bool has_dw = dw_mode && !(dw_mode & 0x20) &&
+		av1_dw_plane_sizes(hw, pic_config, &dw_y_size, &dw_uv_size);
 #ifdef OW_TRIPLE_WRITE
 	int tw_mode = get_triple_write_mode(hw);
 #endif
@@ -4286,6 +4323,8 @@ static void config_sao_hw(struct AV1HW_s *hw, union param_u *params)
 #else
 	data32 = (mc_buffer_size_u_v_h<<16)<<1;
 #endif
+	if (has_dw)
+		data32 = dw_y_size;
 	//printk("data32 = %x, mc_buffer_size_u_v_h = %x, lcu_total = %x\n", data32, mc_buffer_size_u_v_h, pic_config->lcu_total);
     WRITE_VREG(HEVC_SAO_Y_LENGTH ,data32);
 
@@ -4298,6 +4337,8 @@ static void config_sao_hw(struct AV1HW_s *hw, union param_u *params)
 #else
 	data32 = (mc_buffer_size_u_v_h<<16);
 #endif
+	if (has_dw)
+		data32 = dw_uv_size;
     WRITE_VREG(HEVC_SAO_C_LENGTH  ,data32);
 
 #ifndef LOSLESS_COMPRESS_MODE
@@ -4306,8 +4347,7 @@ static void config_sao_hw(struct AV1HW_s *hw, union param_u *params)
 
     WRITE_VREG(HEVC_SAO_C_WPTR, pic_config->mc_u_v_adr);
 #else
-    if (get_double_write_mode(hw) &&
-		(get_double_write_mode(hw) & 0x20) == 0) {
+    if (has_dw) {
 	    WRITE_VREG(HEVC_SAO_Y_START_ADDR, pic_config->dw_y_adr);
 	    WRITE_VREG(HEVC_SAO_C_START_ADDR, pic_config->dw_u_v_adr);
 	    WRITE_VREG(HEVC_SAO_Y_WPTR, pic_config->dw_y_adr);
@@ -4347,8 +4387,9 @@ static void config_sao_hw(struct AV1HW_s *hw, union param_u *params)
 #ifdef AOM_AV1_NV21
 #ifdef DOS_PROJECT
     data32 = READ_VREG(HEVC_SAO_CTRL1);
-    data32 &= (~0x3000);
-    data32 |= (MEM_MAP_MODE << 12); // [13:12] axi_aformat, 0-Linear, 1-32x32, 2-64x32
+    data32 &= ~0xf000;
+    data32 |= ((hw->mem_map_mode & 0x3) << 12) |
+		((av1_dw_stride_alignment(hw) == 64 ? 2 : 1) << 14);
     data32 &= (~0x3);
     data32 |= 0x1; // [1]:dw_disable [0]:cm_disable
     WRITE_VREG(HEVC_SAO_CTRL1, data32);
@@ -4359,13 +4400,14 @@ static void config_sao_hw(struct AV1HW_s *hw, union param_u *params)
 
     data32 = READ_VREG(HEVCD_IPP_AXIIF_CONFIG);
     data32 &= (~0x30);
-    data32 |= (MEM_MAP_MODE << 4); // [5:4]	-- address_format 00:linear 01:32x32 10:64x32
+    data32 |= (hw->mem_map_mode & 0x3) << 4;
     WRITE_VREG(HEVCD_IPP_AXIIF_CONFIG, data32);
 #else
 // m8baby test1902
    data32 = READ_VREG(HEVC_SAO_CTRL1);
-	data32 &= (~0x3000);
-	data32 |= (MEM_MAP_MODE << 12); // [13:12] axi_aformat, 0-Linear, 1-32x32, 2-64x32
+	data32 &= ~0xf000;
+	data32 |= ((hw->mem_map_mode & 0x3) << 12) |
+		((av1_dw_stride_alignment(hw) == 64 ? 2 : 1) << 14);
     data32 &= (~0xff0);
 	//data32 |= 0x670;  // Big-Endian per 64-bit
     data32 |= 0x880;  // Big-Endian per 64-bit
@@ -4379,7 +4421,7 @@ static void config_sao_hw(struct AV1HW_s *hw, union param_u *params)
 
     data32 = READ_VREG(HEVCD_IPP_AXIIF_CONFIG);
 	data32 &= (~0x30);
-	data32 |= (MEM_MAP_MODE << 4); // [5:4]	-- address_format 00:linear 01:32x32 10:64x32
+	data32 |= (hw->mem_map_mode & 0x3) << 4;
 	data32 &= (~0xF);
     data32 |= 0x8;	// Big-Endian per 64-bit
     WRITE_VREG(HEVCD_IPP_AXIIF_CONFIG, data32);
@@ -4388,8 +4430,7 @@ static void config_sao_hw(struct AV1HW_s *hw, union param_u *params)
 /*CHANGE_DONE nnn*/
 	data32 = READ_VREG(HEVC_SAO_CTRL1);
 	data32 &= (~0x3000);
-	data32 |= (mem_map_mode <<
-			   12);
+	data32 |= (hw->mem_map_mode & 0x3) << 12;
 
 /*  [13:12] axi_aformat, 0-Linear,
  *				   1-32x32, 2-64x32
@@ -4403,17 +4444,17 @@ static void config_sao_hw(struct AV1HW_s *hw, union param_u *params)
 	data32 |= endian;	/* Big-Endian per 64-bit */
 #endif
 	data32 &= (~0x3); /*[1]:dw_disable [0]:cm_disable*/
-	if (get_double_write_mode(hw) == 0)
+	if (dw_mode == 0)
 		data32 |= 0x2; /*disable double write*/
-	else if (get_double_write_mode(hw) & 0x10)
+	else if (dw_mode & 0x10)
 		data32 |= 0x1; /*disable cm*/
 	 if (get_cpu_major_id() >= AM_MESON_CPU_MAJOR_ID_G12A) { /* >= G12A dw write control */
 		unsigned int data;
 		data = READ_VREG(HEVC_DBLK_CFGB);
 		data &= (~0x300); /*[8]:first write enable (compress)  [9]:double write enable (uncompress)*/
-		if (get_double_write_mode(hw) == 0)
+		if (dw_mode == 0)
 			data |= (0x1 << 8); /*enable first write*/
-		else if (get_double_write_mode(hw) & 0x10)
+		else if (dw_mode & 0x10)
 			data |= (0x1 << 9); /*double write only*/
 		else
 			data |= ((0x1 << 8)  |(0x1 << 9));
@@ -4444,7 +4485,7 @@ static void config_sao_hw(struct AV1HW_s *hw, union param_u *params)
 	*/
 	WRITE_VREG(HEVC_SAO_CTRL1, data32);
 
-	if (get_double_write_mode(hw) & 0x10) {
+	if (dw_mode & 0x10) {
 		/* [23:22] dw_v1_ctrl
 		 *[21:20] dw_v0_ctrl
 		 *[19:18] dw_h1_ctrl
@@ -4457,11 +4498,9 @@ static void config_sao_hw(struct AV1HW_s *hw, union param_u *params)
 	} else {
 		data32 = READ_VREG(HEVC_SAO_CTRL5);
 		data32 &= (~(0xff << 16));
-		if ((get_double_write_mode(hw) & 0xf) == 2 ||
-			(get_double_write_mode(hw) & 0xf) == 3)
+		if ((dw_mode & 0xf) == 2 || (dw_mode & 0xf) == 3)
 			data32 |= (0xff<<16);
-		else if ((get_double_write_mode(hw) & 0xf) == 4 ||
-			(get_double_write_mode(hw) & 0xf) == 5)
+		else if ((dw_mode & 0xf) == 4 || (dw_mode & 0xf) == 5)
 			data32 |= (0x33<<16);
 		WRITE_VREG(HEVC_SAO_CTRL5, data32);
 	}
@@ -4520,8 +4559,7 @@ static void config_sao_hw(struct AV1HW_s *hw, union param_u *params)
 	data32 = READ_VREG(HEVCD_IPP_AXIIF_CONFIG);
 	data32 &= (~0x30);
 	/* [5:4]	-- address_format 00:linear 01:32x32 10:64x32 */
-	data32 |= (mem_map_mode <<
-			   4);
+	data32 |= (hw->mem_map_mode & 0x3) << 4;
 	data32 &= (~0xF);
 	data32 |= 0xf;  /* valid only when double write only */
 		/*data32 |= 0x8;*/		/* Big-Endian per 64-bit */
@@ -6020,40 +6058,30 @@ static int av1_local_init(struct AV1HW_s *hw)
 		buf_alloc_width = 8192;
 		buf_alloc_height = 4608;
 	}
-#if 0
-	hw->init_pic_w = hw->max_pic_w ? hw->max_pic_w :
-		(buf_alloc_width ? buf_alloc_width :
-		(hw->vav1_amstream_dec_info.width ?
-		hw->vav1_amstream_dec_info.width :
-		hw->work_space_buf->max_width));
-	hw->init_pic_h = hw->max_pic_h ? hw->max_pic_h :
-		(buf_alloc_height ? buf_alloc_height :
-		(hw->vav1_amstream_dec_info.height ?
-		hw->vav1_amstream_dec_info.height :
-		hw->work_space_buf->max_height));
-#else
-	hw->init_pic_w = hw->max_pic_w ? hw->max_pic_w :
-		(hw->vav1_amstream_dec_info.width ? hw->vav1_amstream_dec_info.width :
-		(buf_alloc_width ? buf_alloc_width : hw->work_space_buf->max_width));
-	hw->init_pic_h = hw->max_pic_h ? hw->max_pic_h :
-		(hw->vav1_amstream_dec_info.height ? hw->vav1_amstream_dec_info.height :
-		(buf_alloc_height ? buf_alloc_height : hw->work_space_buf->max_height));
-#endif
+	if (!hw->pic_list_init_done || hw->is_used_v4l) {
+		hw->init_pic_w = hw->max_pic_w ? hw->max_pic_w :
+			(hw->vav1_amstream_dec_info.width ? hw->vav1_amstream_dec_info.width :
+			(buf_alloc_width ? buf_alloc_width : hw->work_space_buf->max_width));
+		hw->init_pic_h = hw->max_pic_h ? hw->max_pic_h :
+			(hw->vav1_amstream_dec_info.height ? hw->vav1_amstream_dec_info.height :
+			(buf_alloc_height ? buf_alloc_height : hw->work_space_buf->max_height));
+	}
     hw->pbi->frame_width = hw->init_pic_w;
     hw->pbi->frame_height = hw->init_pic_h;
 
 	/* video is not support unaligned with 64 in tl1
 	** vdec canvas mode will be linear when dump yuv is set
 	*/
-	if ((get_cpu_major_id() >= AM_MESON_CPU_MAJOR_ID_SM1) &&
+	if (!hw->pic_list_init_done && !hw->is_used_v4l &&
+		(get_cpu_major_id() >= AM_MESON_CPU_MAJOR_ID_SM1) &&
 		(hw->double_write_mode != 0) &&
 		(((hw->max_pic_w % 64) != 0) ||
 		(hw->vav1_amstream_dec_info.width % 64) != 0)) {
 		if (hw_to_vdec(hw)->canvas_mode !=
 			CANVAS_BLKMODE_LINEAR)
-			mem_map_mode = 2;
+			hw->mem_map_mode = 2;
 		else {
-			mem_map_mode = 0;
+			hw->mem_map_mode = 0;
 			av1_print(hw, AOM_DEBUG_HW_MORE, "vdec blkmod linear, force mem_map_mode 0\n");
 		}
 	}
@@ -6182,21 +6210,28 @@ static void set_canvas(struct AV1HW_s *hw,
 	struct vdec_s *vdec = hw_to_vdec(hw);
 	int canvas_w = ALIGN(pic_config->y_crop_width, 64)/4;
 	int canvas_h = ALIGN(pic_config->y_crop_height, 32)/4;
-	int blkmode = mem_map_mode;
+	int blkmode = hw->mem_map_mode;
 	/*CANVAS_BLKMODE_64X32*/
 	if	(pic_config->double_write_mode) {
-		canvas_w = pic_config->y_crop_width	/
-				get_double_write_ratio(hw,
-					pic_config->double_write_mode);
-		canvas_h = pic_config->y_crop_height /
-				get_double_write_ratio(hw,
-					pic_config->double_write_mode);
+		int ratio = get_double_write_ratio(hw, pic_config->double_write_mode);
+		int canvas_uv_h;
 
-		if (mem_map_mode == 0)
-			canvas_w = ALIGN(canvas_w, 32);
-		else
-			canvas_w = ALIGN(canvas_w, 64);
+#ifndef AOM_AV1_NV21
+		/*
+		 * config_sao_hw() unconditionally programs HEVC_SAO_CTRL1[15:14]=2
+		 * (64-byte AXI line alignment) and config_pic() allocates
+		 * pic_width_64_dw, so linear canvases must also align
+		 * stride to 64 bytes (e.g. 1080p / 4 = 480 -> hardware pitch 512).
+		 */
+		canvas_w = DIV_ROUND_UP(pic_config->y_crop_width, ratio);
+		canvas_h = DIV_ROUND_UP(pic_config->y_crop_height, ratio);
+#else
+		canvas_w = pic_config->y_crop_width / ratio;
+		canvas_h = pic_config->y_crop_height / ratio;
+#endif
+		canvas_w = ALIGN(canvas_w, av1_dw_stride_alignment(hw));
 		canvas_h = ALIGN(canvas_h, 32);
+		canvas_uv_h = av1_dw_uv_height(hw, canvas_h);
 
 		if (vdec->parallel_dec == 1) {
 			if (pic_config->y_canvas_index == -1)
@@ -6214,7 +6249,7 @@ static void set_canvas(struct AV1HW_s *hw,
 			pic_config->dw_y_adr, canvas_w, canvas_h,
 			CANVAS_ADDR_NOWRAP, blkmode, hw->is_used_v4l ? 0 : 7);
 		canvas_config_ex(pic_config->uv_canvas_index,
-			pic_config->dw_u_v_adr,	canvas_w, canvas_h,
+			pic_config->dw_u_v_adr, canvas_w, canvas_uv_h,
 			CANVAS_ADDR_NOWRAP, blkmode, hw->is_used_v4l ? 0 : 7);
 
 #ifdef MULTI_INSTANCE_SUPPORT
@@ -6232,8 +6267,9 @@ static void set_canvas(struct AV1HW_s *hw,
 				pic_config->dw_u_v_adr;
 		pic_config->canvas_config[1].width =
 				canvas_w;
+		/* Existing V4L receivers interpret this field in luma rows. */
 		pic_config->canvas_config[1].height =
-				canvas_h;
+				hw->is_used_v4l ? canvas_h : canvas_uv_h;
 		pic_config->canvas_config[1].block_mode =
 				blkmode;
 		pic_config->canvas_config[1].endian = hw->is_used_v4l ? 0 : 7;
@@ -6243,7 +6279,7 @@ static void set_canvas(struct AV1HW_s *hw,
 	if (pic_config->triple_write_mode) {
 		canvas_w = pic_config->y_crop_width /
 			get_double_write_ratio_tw(pic_config->triple_write_mode & 0xf);	//same ratio with double write
-		canvas_h = pic_config->y_crop_width /
+		canvas_h = pic_config->y_crop_height /
 			get_double_write_ratio_tw(pic_config->triple_write_mode & 0xf);
 
 		canvas_w = ALIGN(canvas_w, 64);
@@ -6526,41 +6562,52 @@ static struct vframe_s *vav1_vf_peek(void *op_arg)
 {
 	struct vframe_s *vf[2] = {0, 0};
 	struct AV1HW_s *hw = (struct AV1HW_s *)op_arg;
+	unsigned long flags;
 
 	if (step == 2)
 		return NULL;
 
-	if (kfifo_len(&hw->display_q) > VF_POOL_SIZE) {
+	spin_lock_irqsave(&hw->display_q_lock, flags);
+	if (kfifo_len(&hw->display_q) > kfifo_size(&hw->display_q)) {
 		av1_print(hw, AV1_DEBUG_BUFMGR,
 			"kfifo len:%d invaild, peek error\n",
 			kfifo_len(&hw->display_q));
+		spin_unlock_irqrestore(&hw->display_q_lock, flags);
 		return NULL;
 	}
 
-	if (kfifo_out_peek(&hw->display_q, (void *)&vf, 2)) {
+	if (kfifo_out_peek(&hw->display_q, vf, 2)) {
 		if (vf[1]) {
 			vf[0]->next_vf_pts_valid = true;
 			vf[0]->next_vf_pts = vf[1]->pts;
 		} else
 			vf[0]->next_vf_pts_valid = false;
-		return vf[0];
 	}
-
-	return NULL;
+	spin_unlock_irqrestore(&hw->display_q_lock, flags);
+	return vf[0];
 }
 
 static struct vframe_s *vav1_vf_get(void *op_arg)
 {
-	struct vframe_s *vf;
+	struct vframe_s *vf, *next_vf;
 	struct AV1HW_s *hw = (struct AV1HW_s *)op_arg;
+	unsigned long queue_flags;
+	bool got;
 
 	if (step == 2)
 		return NULL;
 	else if (step == 1)
 			step = 2;
 
-	if (kfifo_get(&hw->display_q, &vf)) {
-		struct vframe_s *next_vf = NULL;
+	spin_lock_irqsave(&hw->display_q_lock, queue_flags);
+	got = kfifo_get(&hw->display_q, &vf);
+	if (got) {
+		vf->next_vf_pts_valid = kfifo_peek(&hw->display_q, &next_vf) && next_vf;
+		if (vf->next_vf_pts_valid)
+			vf->next_vf_pts = next_vf->pts;
+	}
+	spin_unlock_irqrestore(&hw->display_q_lock, queue_flags);
+	if (got) {
 		uint8_t index = vf->index & 0xff;
 		ATRACE_COUNTER(hw->trace.disp_q_name, kfifo_len(&hw->display_q));
 		if (index < hw->used_buf_num ||
@@ -6582,11 +6629,6 @@ static struct vframe_s *vav1_vf_get(void *op_arg)
 				unlock_buffer_pool(hw->common.buffer_pool, flags);
 			}
 
-			if (kfifo_peek(&hw->display_q, &next_vf) && next_vf) {
-				vf->next_vf_pts_valid = true;
-				vf->next_vf_pts = next_vf->pts;
-			} else
-				vf->next_vf_pts_valid = false;
 #ifdef DUMP_FILMGRAIN
 			if (index == fg_dump_index) {
 				unsigned long flags;
@@ -6613,15 +6655,16 @@ static void vav1_vf_put(struct vframe_s *vf, void *op_arg)
 	struct AV1HW_s *hw = (struct AV1HW_s *)op_arg;
 	uint8_t index;
 	unsigned long flags;
+	unsigned long nq_flags;
+	unsigned int nq_len;
 
 	if ((vf == NULL) || (hw == NULL))
+		return;
+	if (vf == &hw->vframe_dummy)
 		return;
 
 	index = vf->index & 0xff;
 
-	kfifo_put(&hw->newframe_q, (const struct vframe_s *)vf);
-	ATRACE_COUNTER(hw->trace.new_q_name, kfifo_len(&hw->newframe_q));
-	hw->vf_put_count++;
 	if (debug & AOM_DEBUG_VFRAME) {
 		lock_buffer_pool(hw->common.buffer_pool, flags);
 		av1_print(hw, AOM_DEBUG_VFRAME, "%s index 0x%x type 0x%x w/h %d/%d, pts %d, %lld, ts: %llu\n",
@@ -6646,13 +6689,23 @@ static void vav1_vf_put(struct vframe_s *vf, void *op_arg)
 		if (hw->is_used_v4l)
 			pool->frame_bufs[index].buf.vframe_bound = true;
 
-		if (hw->wait_buf)
+		if (hw->wait_buf && !READ_ONCE(hw->vf_publish_closed))
 			WRITE_VREG(HEVC_ASSIST_MBOX0_IRQ_REG,
 						0x1);
 		hw->last_put_idx = index;
 		hw->new_frame_displayed++;
 		unlock_buffer_pool(hw->common.buffer_pool, flags);
 	}
+
+	vf->hdr10_l1_session = 0;
+	vf->hdr10_l1_frame_id = 0;
+
+	spin_lock_irqsave(&hw->newframe_q_lock, nq_flags);
+	kfifo_put(&hw->newframe_q, (const struct vframe_s *)vf);
+	nq_len = kfifo_len(&hw->newframe_q);
+	hw->vf_put_count++;
+	spin_unlock_irqrestore(&hw->newframe_q_lock, nq_flags);
+	ATRACE_COUNTER(hw->trace.new_q_name, nq_len);
 
 }
 
@@ -6816,7 +6869,8 @@ static void update_vf_memhandle(struct AV1HW_s *hw,
 	if (hw->is_used_v4l)
 		return;
 
-	if (pic->index < 0) {
+	if (pic->index < 0 || pic->index >= FRAME_BUFFERS ||
+	    pic->BUF_index < 0 || pic->BUF_index >= FRAME_BUFFERS) {
 		vf->mem_handle = NULL;
 		vf->mem_head_handle = NULL;
 		vf->mem_dw_handle = NULL;
@@ -6842,7 +6896,8 @@ static void update_vf_memhandle(struct AV1HW_s *hw,
 			decoder_bmmu_box_get_mem_handle(
 				hw->bmmu_box,
 				HEADER_BUFFER_IDX(hw->buffer_wrap[pic->BUF_index]));
-		if (hw->double_write_mode == 3)
+		if (pic->double_write_mode == 3 ||
+		    pic->double_write_mode == 5)
 			vf->mem_dw_handle =
 				decoder_bmmu_box_get_mem_handle(
 					hw->bmmu_box,
@@ -6889,6 +6944,9 @@ static inline void av1_update_gvs(struct AV1HW_s *hw, struct vframe_s *vf,
 
 }
 
+static bool vav1_submit_l1_or_publish(struct AV1HW_s *hw, struct vframe_s *vf,
+				      int dw_mode);
+
 static int prepare_display_buf(struct AV1HW_s *hw,
 				struct PIC_BUFFER_CONFIG_s *pic_config)
 {
@@ -6902,10 +6960,20 @@ static int prepare_display_buf(struct AV1HW_s *hw,
 	int i, reclac_flag = 0;
 
 	av1_print(hw, AOM_DEBUG_VFRAME, "%s index = %d\r\n", __func__, pic_config->index);
-	if (kfifo_get(&hw->newframe_q, &vf) == 0) {
-		av1_print(hw, 0, "fatal error, no available buffer slot.");
-		return -1;
+	{
+		unsigned long nq_flags;
+		unsigned int got_vf;
+
+		spin_lock_irqsave(&hw->newframe_q_lock, nq_flags);
+		got_vf = kfifo_get(&hw->newframe_q, &vf);
+		spin_unlock_irqrestore(&hw->newframe_q_lock, nq_flags);
+		if (got_vf == 0) {
+			av1_print(hw, 0, "fatal error, no available buffer slot.");
+			return -1;
+		}
 	}
+	vf->hdr10_l1_session = 0;
+	vf->hdr10_l1_frame_id = 0;
 	/* swap uv */
 	if (hw->is_used_v4l) {
 		if ((v4l2_ctx->cap_pix_fmt == V4L2_PIX_FMT_NV12) ||
@@ -7229,11 +7297,6 @@ static int prepare_display_buf(struct AV1HW_s *hw,
 
 		av1_inc_vf_ref(hw, pic_config->index);
 		decoder_do_frame_check(hw_to_vdec(hw), vf);
-		vdec_vframe_ready(hw_to_vdec(hw), vf);
-		kfifo_put(&hw->display_q, (const struct vframe_s *)vf);
-		ATRACE_COUNTER(hw->trace.pts_name, vf->pts);
-		ATRACE_COUNTER(hw->trace.new_q_name, kfifo_len(&hw->newframe_q));
-		ATRACE_COUNTER(hw->trace.disp_q_name, kfifo_len(&hw->display_q));
 
 		hw->vf_pre_count++;
 		/*count info*/
@@ -7247,14 +7310,243 @@ static int prepare_display_buf(struct AV1HW_s *hw,
 		tmp4x.bit_depth_chroma = bit_depth_chroma;
 		tmp4x.double_write_mode = pic_config->double_write_mode;
 		vdec_fill_vdec_frame(hw_to_vdec(hw), &hw->vframe_qos, &tmp4x, vf, pic_config->hw_decode_time);
-		if (without_display_mode == 0) {
-			vf_notify_receiver(hw->provider_name,
-				VFRAME_EVENT_PROVIDER_VFRAME_READY, NULL);
-		} else
-			vav1_vf_put(vav1_vf_get(hw), hw);
+
+		vav1_submit_l1_or_publish(hw, vf, pic_config->double_write_mode);
 	}
 
 	return 0;
+}
+
+static bool vav1_close_publish_gate(struct AV1HW_s *hw, bool wait_forever)
+{
+	WRITE_ONCE(hw->vf_publish_closed, true);
+	smp_mb();
+	if (wait_forever) {
+		wait_event(hw->vf_pub_wq,
+			   atomic_read(&hw->vf_pub_inflight) == 0);
+		return true;
+	}
+	if (!wait_event_timeout(hw->vf_pub_wq,
+				atomic_read(&hw->vf_pub_inflight) == 0,
+				msecs_to_jiffies(2000))) {
+		pr_err("%s: publish gate timed out with %d inflight\n",
+		       __func__, atomic_read(&hw->vf_pub_inflight));
+		return false;
+	}
+	return true;
+}
+
+static inline void vav1_pub_inflight_dec(struct AV1HW_s *hw)
+{
+	if (atomic_dec_and_test(&hw->vf_pub_inflight))
+		wake_up_all(&hw->vf_pub_wq);
+}
+
+static void vav1_publish_display_vf(struct AV1HW_s *hw, struct vframe_s *vf)
+{
+	struct vdec_s *vdec = hw_to_vdec(hw);
+	bool is_eos = (vf == &hw->vframe_dummy);
+	u32 __maybe_unused pts = vf->pts;
+	unsigned long flags;
+	bool queued;
+
+	atomic_inc(&hw->vf_pub_inflight);
+	smp_mb__after_atomic();
+	if (READ_ONCE(hw->vf_publish_closed)) {
+		if (!is_eos)
+			vav1_vf_put(vf, hw);
+		vav1_pub_inflight_dec(hw);
+		return;
+	}
+
+	vdec_vframe_ready(vdec, vf);
+	spin_lock_irqsave(&hw->display_q_lock, flags);
+	queued = kfifo_put(&hw->display_q, vf);
+	spin_unlock_irqrestore(&hw->display_q_lock, flags);
+	if (!queued) {
+		if (!is_eos)
+			vav1_vf_put(vf, hw);
+		vav1_pub_inflight_dec(hw);
+		return;
+	}
+	if (is_eos) {
+		vf_notify_receiver(vdec->vf_provider_name,
+				   VFRAME_EVENT_PROVIDER_VFRAME_READY, NULL);
+		vav1_pub_inflight_dec(hw);
+		return;
+	}
+	ATRACE_COUNTER(hw->trace.pts_name, pts);
+	ATRACE_COUNTER(hw->trace.disp_q_name, kfifo_len(&hw->display_q));
+	if (without_display_mode == 0) {
+		vf_notify_receiver(hw->provider_name,
+				   VFRAME_EVENT_PROVIDER_VFRAME_READY, NULL);
+	} else {
+		struct vframe_s *drop_vf = vav1_vf_get(hw);
+
+		if (drop_vf && drop_vf != &hw->vframe_dummy)
+			vav1_vf_put(drop_vf, hw);
+	}
+	vav1_pub_inflight_dec(hw);
+}
+
+static bool vav1_submit_l1_or_publish(struct AV1HW_s *hw, struct vframe_s *vf,
+				      int dw_mode)
+{
+	bool is_eos = (vf == &hw->vframe_dummy);
+
+	vf->hdr10_l1_session = 0;
+	vf->hdr10_l1_frame_id = 0;
+	if (READ_ONCE(hw->vf_publish_closed)) {
+		if (!is_eos)
+			vav1_vf_put(vf, hw);
+		return false;
+	}
+	if (vav1_l1_wq) {
+		unsigned long l1_flags;
+		struct vav1_l1_item item;
+		bool eligible = (dw_mode == 3 || dw_mode == 5) &&
+				!is_eos && !READ_ONCE(without_display_mode) &&
+				(vf->type & VIDTYPE_COMPRESS) &&
+				vf->canvas0Addr == (u32)-1 &&
+				vf->canvas0_config[0].phy_addr &&
+				vf->canvas0_config[1].phy_addr;
+		bool use_l1 = false;
+		unsigned int put_n = 0;
+
+		spin_lock_irqsave(&hw->l1_q_lock, l1_flags);
+		if (!READ_ONCE(hw->vf_publish_closed) &&
+		    hw->l1_dw_enabled && hw->l1_session_id != 0) {
+			eligible = eligible &&
+				get_double_write_ratio(hw, dw_mode) == hw->l1_dw_ratio;
+			use_l1 = true;
+			item.vf = vf;
+			item.session_id = hw->l1_session_id;
+			item.dw_ratio = hw->l1_dw_ratio;
+			item.analyze = eligible;
+			if (eligible) {
+				hw->l1_frame_seq++;
+				if (hw->l1_frame_seq == 0)
+					hw->l1_frame_seq = 1;
+				vf->hdr10_l1_session = hw->l1_session_id;
+				vf->hdr10_l1_frame_id = hw->l1_frame_seq;
+				item.frame_id = hw->l1_frame_seq;
+				item.reset_seq = dv_hdr10_l1_current_reset_seq();
+			} else {
+				item.frame_id = 0;
+				item.reset_seq = 0;
+			}
+			put_n = kfifo_put(&hw->l1_q, item);
+			if (put_n)
+				queue_work(vav1_l1_wq, &hw->l1_work);
+		}
+		spin_unlock_irqrestore(&hw->l1_q_lock, l1_flags);
+
+		if (use_l1) {
+			if (!put_n && !is_eos) {
+				vf->hdr10_l1_session = 0;
+				vf->hdr10_l1_frame_id = 0;
+				vav1_vf_put(vf, hw);
+			}
+			return true;
+		}
+	}
+
+	vav1_publish_display_vf(hw, vf);
+	return false;
+}
+
+static void vav1_l1_work(struct work_struct *work)
+{
+	struct AV1HW_s *hw = container_of(work, struct AV1HW_s, l1_work);
+
+	for (;;) {
+		struct vav1_l1_item item;
+		unsigned long flags;
+		unsigned int pending = 0;
+		bool got, enabled = false;
+
+		spin_lock_irqsave(&hw->l1_q_lock, flags);
+		got = kfifo_get(&hw->l1_q, &item);
+		if (got) {
+			enabled = hw->l1_dw_enabled &&
+				  item.session_id != 0 &&
+				  item.session_id == hw->l1_session_id;
+			pending = kfifo_len(&hw->l1_q);
+		}
+		spin_unlock_irqrestore(&hw->l1_q_lock, flags);
+
+		if (!got || !item.vf)
+			break;
+		if (!enabled) {
+			item.vf->hdr10_l1_session = 0;
+			item.vf->hdr10_l1_frame_id = 0;
+			if (item.vf != &hw->vframe_dummy)
+				vav1_vf_put(item.vf, hw);
+			continue;
+		}
+
+		if (item.analyze && pending <= VAV1_L1_BACKLOG_SKIP_THRESH) {
+			dv_hdr10_l1_analyze_vframe(item.vf, item.session_id,
+						   item.frame_id, item.reset_seq,
+						   (int)item.dw_ratio);
+		} else {
+			item.vf->hdr10_l1_session = 0;
+			item.vf->hdr10_l1_frame_id = 0;
+		}
+
+		spin_lock_irqsave(&hw->l1_q_lock, flags);
+		enabled = hw->l1_dw_enabled &&
+			  item.session_id == hw->l1_session_id;
+		spin_unlock_irqrestore(&hw->l1_q_lock, flags);
+		if (!enabled) {
+			item.vf->hdr10_l1_session = 0;
+			item.vf->hdr10_l1_frame_id = 0;
+			if (item.vf != &hw->vframe_dummy)
+				vav1_vf_put(item.vf, hw);
+			continue;
+		}
+
+		vav1_publish_display_vf(hw, item.vf);
+	}
+}
+
+static bool vav1_l1_stop_and_drain(struct AV1HW_s *hw, bool wait_forever)
+{
+	unsigned long flags;
+	u32 old_sid;
+	bool drained;
+
+	WRITE_ONCE(hw->vf_publish_closed, true);
+	smp_mb();
+	spin_lock_irqsave(&hw->l1_q_lock, flags);
+	hw->l1_dw_enabled = false;
+	old_sid = hw->l1_session_id;
+	hw->l1_session_id = 0;
+	spin_unlock_irqrestore(&hw->l1_q_lock, flags);
+
+	cancel_work_sync(&hw->l1_work);
+	drained = vav1_close_publish_gate(hw, wait_forever);
+
+	for (;;) {
+		struct vav1_l1_item item;
+		bool got;
+
+		spin_lock_irqsave(&hw->l1_q_lock, flags);
+		got = kfifo_get(&hw->l1_q, &item);
+		spin_unlock_irqrestore(&hw->l1_q_lock, flags);
+		if (!got)
+			break;
+		if (item.vf) {
+			item.vf->hdr10_l1_session = 0;
+			item.vf->hdr10_l1_frame_id = 0;
+			if (item.vf != &hw->vframe_dummy)
+				vav1_vf_put(item.vf, hw);
+		}
+	}
+
+	if (old_sid)
+		dv_hdr10_l1_session_end(old_sid);
+	return drained;
 }
 
 void av1_raw_write_image(AV1Decoder *pbi, PIC_BUFFER_CONFIG *sd)
@@ -7296,10 +7588,7 @@ static int notify_v4l_eos(struct vdec_s *vdec)
 		vf->v4l_mem_handle	= (index == INVALID_IDX) ? (ulong)fb :
 					hw->m_BUF[index].v4l_ref_buf_addr;
 
-		vdec_vframe_ready(vdec, vf);
-		kfifo_put(&hw->display_q, (const struct vframe_s *)vf);
-		vf_notify_receiver(vdec->vf_provider_name,
-			VFRAME_EVENT_PROVIDER_VFRAME_READY, NULL);
+		vav1_submit_l1_or_publish(hw, vf, 0);
 
 		av1_print(hw, PRINT_FLAG_V4L_DETAIL,
 			"[%d] AV1 EOS notify.\n", (hw->is_used_v4l)?ctx->id:vdec->id);
@@ -8054,7 +8343,14 @@ int av1_continue_decoding(struct AV1HW_s *hw, int obu_type)
 		ATRACE_COUNTER(hw->trace.decode_header_memory_time_name, TRACE_HEADER_REGISTER_START);
 #ifdef DUAL_DECODE
 #else
-		config_pic_size(hw, hw->aom_param.p.bit_depth);
+		ret = config_pic_size(hw, hw->aom_param.p.bit_depth);
+		if (ret < 0) {
+			cm->show_frame = 0;
+			av1_print(hw, 0, "AV1 frame exceeds allocated buffers: %dx%d (%d)\n",
+				  cur_pic_config->y_crop_width, cur_pic_config->y_crop_height, ret);
+			WRITE_VREG(HEVC_DEC_STATUS_REG, AOM_AV1_SEARCH_HEAD);
+			return ret;
+		}
 #endif
 		if (get_mv_buf(hw, &cm->cur_frame->buf) < 0) {
 			av1_print(hw, 0,
@@ -8078,7 +8374,7 @@ int av1_continue_decoding(struct AV1HW_s *hw, int obu_type)
 				pr_err("can't alloc need mmu1,idx %d ret =%d\n",
 				cm->cur_frame->buf.index, ret);
 #ifdef AOM_AV1_MMU_DW
-			if (hw->dw_mmu_enable) {
+			if (ret >= 0 && hw->dw_mmu_enable) {
 				ret = av1_alloc_mmu_dw(hw,
 				cm->cur_frame->buf.index,
 				cur_pic_config->y_crop_width,
@@ -8096,8 +8392,11 @@ int av1_continue_decoding(struct AV1HW_s *hw, int obu_type)
 			if (crc_debug_flag & 0x40)
 				mv_buffer_fill_zero(hw, &cm->cur_frame->buf);
 #endif
-		} else {
-			ret = 0;
+		}
+		if (ret < 0) {
+			cm->show_frame = 0;
+			WRITE_VREG(HEVC_DEC_STATUS_REG, AOM_AV1_SEARCH_HEAD);
+			return ret;
 		}
 		if (av1_frame_is_inter(&hw->common)) {
 			//if ((pbi->common.frame_type != KEY_FRAME) && (!pbi->common.intra_only)) {
@@ -8206,7 +8505,12 @@ int av1_continue_decoding(struct AV1HW_s *hw, int obu_type)
 			}
 		}
 		/*pr_info("Decode Frame Data %d\n", hw->frame_count);*/
-		config_pic_size(hw, av1_param.p.bit_depth);
+		ret = config_pic_size(hw, av1_param.p.bit_depth);
+		if (ret < 0) {
+			cm->show_frame = 0;
+			WRITE_VREG(HEVC_DEC_STATUS_REG, AV1_10B_DISCARD_NAL);
+			return ret;
+		}
 
 		if ((hw->common.frame_type != KEY_FRAME)
 			&& (!hw->common.intra_only)) {
@@ -8781,12 +9085,16 @@ static int av1_postproc(struct AV1HW_s *hw)
 
 static int vav1_get_ps_info(struct AV1HW_s *hw, struct aml_vdec_ps_infos *ps)
 {
-	int dw_mode = v4l_parser_get_double_write_mode(hw);
+	int dw_mode = av1_dw_mode_for_size(hw, hw->frame_width, hw->frame_height);
+	int ratio = get_double_write_ratio(hw, dw_mode);
 
-	ps->visible_width 	= hw->frame_width / get_double_write_ratio(hw, dw_mode);
-	ps->visible_height 	= hw->frame_height / get_double_write_ratio(hw, dw_mode);
-	ps->coded_width 	= ALIGN(hw->frame_width, 32) / get_double_write_ratio(hw, dw_mode);
-	ps->coded_height 	= ALIGN(hw->frame_height, 32) / get_double_write_ratio(hw, dw_mode);
+	ps->visible_width	= hw->frame_width / ratio;
+	ps->visible_height	= hw->frame_height / ratio;
+	ps->coded_width		= ALIGN(DIV_ROUND_UP(hw->frame_width, ratio),
+					av1_dw_stride_alignment(hw));
+	/* V4L allocates chroma as half the coded luma area. */
+	ps->coded_height	= ALIGN(DIV_ROUND_UP(hw->frame_height, ratio),
+					hw->mem_map_mode == CANVAS_BLKMODE_LINEAR ? 32 : 64);
 	ps->dpb_size 		= hw->used_buf_num;
 
 	return 0;
@@ -9081,19 +9389,23 @@ static irqreturn_t vav1_isr_thread_fn(int irq, void *data)
 			vav1_mmu_map_free(hw);
 			hw->max_pic_w = hw->aom_param.p.max_frame_width;
 			hw->max_pic_h = hw->aom_param.p.max_frame_height;
-			hw->init_pic_w = hw->max_pic_w;
-			hw->init_pic_h = hw->max_pic_h;
-			hw->pbi->frame_width = hw->init_pic_w;
-			hw->pbi->frame_height = hw->init_pic_h;
-			if (IS_8K_SIZE(hw->max_pic_w, hw->max_pic_h)) {
+			/* Replacing the MMU map does not grow the native frame pool. */
+			if (!hw->pic_list_init_done || hw->is_used_v4l) {
+				hw->init_pic_w = hw->max_pic_w;
+				hw->init_pic_h = hw->max_pic_h;
+				hw->pbi->frame_width = hw->init_pic_w;
+				hw->pbi->frame_height = hw->init_pic_h;
+			}
+			if (!hw->pic_list_init_done && IS_8K_SIZE(hw->max_pic_w, hw->max_pic_h)) {
 				hw->double_write_mode = 4;
 				hw->used_buf_num = MAX_BUF_NUM_LESS;
 				if (hw->used_buf_num > REF_FRAMES_4K)
 					hw->mv_buf_margin = hw->used_buf_num - REF_FRAMES_4K + 1;
-				if (((hw->max_pic_w % 64) != 0) &&
+				if (!hw->is_used_v4l &&
+					((hw->max_pic_w % 64) != 0) &&
 					(hw_to_vdec(hw)->canvas_mode != CANVAS_BLKMODE_LINEAR))
-					mem_map_mode = 2;
-				av1_print(hw, 0, "force 8k double write 4, mem_map_mode %d\n", mem_map_mode);
+					hw->mem_map_mode = 2;
+				av1_print(hw, 0, "force 8k double write 4, mem_map_mode %d\n", hw->mem_map_mode);
 			}
 			vav1_mmu_map_alloc(hw);
 			if (hw->mmu_enable)
@@ -9121,6 +9433,60 @@ static irqreturn_t vav1_isr_thread_fn(int irq, void *data)
 		}
 
 	    if (!hw->pic_list_init_done) {
+			if (hw->m_ins_flag && !hw->is_used_v4l &&
+			    !vdec_secure(hw_to_vdec(hw)) &&
+			    !(double_write_mode & 0x80000000) &&
+			    bit_depth_luma >= 10 &&
+			    hw->mem_map_mode == 0 &&
+			    !IS_8K_SIZE(hw->max_pic_w, hw->max_pic_h)) {
+				int l1_dw = dv_hdr10_l1_want_dw_mode(
+					hw->video_signal_type,
+					hw->max_pic_w, hw->max_pic_h,
+					hw->frame_dur, false, false);
+
+				if (l1_dw == 3 || l1_dw == 5) {
+					unsigned long l1_flags;
+					u32 old_sid;
+					u32 sid = dv_hdr10_l1_session_begin();
+
+					spin_lock_irqsave(&hw->l1_q_lock, l1_flags);
+					old_sid = hw->l1_session_id;
+					if (sid != 0) {
+						hw->double_write_mode = l1_dw;
+						hw->l1_dw_ratio = get_double_write_ratio(hw, l1_dw);
+						hw->l1_session_id = sid;
+						hw->l1_frame_seq = 0;
+						hw->l1_dw_enabled = true;
+					} else {
+						hw->l1_dw_enabled = false;
+						hw->l1_session_id = 0;
+						hw->l1_dw_ratio = 0;
+						hw->double_write_mode = hw->orig_double_write_mode;
+					}
+					spin_unlock_irqrestore(&hw->l1_q_lock, l1_flags);
+					if (old_sid)
+						dv_hdr10_l1_session_end(old_sid);
+					if (sid != 0)
+						av1_print(hw, 0,
+							  "hdr10_l1: enable dw_mode=%d ratio=%u sid=%u (%dx%d sig=0x%x)\n",
+							  l1_dw, hw->l1_dw_ratio, sid,
+							  hw->max_pic_w, hw->max_pic_h,
+							  hw->video_signal_type);
+				} else {
+					unsigned long l1_flags;
+					u32 old_sid;
+
+					spin_lock_irqsave(&hw->l1_q_lock, l1_flags);
+					hw->l1_dw_enabled = false;
+					old_sid = hw->l1_session_id;
+					hw->l1_session_id = 0;
+					hw->l1_dw_ratio = 0;
+					hw->double_write_mode = hw->orig_double_write_mode;
+					spin_unlock_irqrestore(&hw->l1_q_lock, l1_flags);
+					if (old_sid)
+						dv_hdr10_l1_session_end(old_sid);
+				}
+			}
 #if 0
 			if (hw->m_ins_flag) {
 				/* picture list init.*/
@@ -9808,21 +10174,46 @@ static int vav1_local_init(struct AV1HW_s *hw)
 	if (hw->frame_dur == 0)
 		hw->frame_dur = 96000 / 24;
 
-	INIT_KFIFO(hw->display_q);
-	INIT_KFIFO(hw->newframe_q);
+	if (atomic_read(&hw->vf_pub_inflight) > 0) {
+		pr_err("%s: publish gate still busy (%d), keeping gate closed\n",
+		       __func__, atomic_read(&hw->vf_pub_inflight));
+		WRITE_ONCE(hw->vf_publish_closed, true);
+		return -EBUSY;
+	}
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&hw->display_q_lock, flags);
+		INIT_KFIFO(hw->display_q);
+		spin_unlock_irqrestore(&hw->display_q_lock, flags);
+	}
+	INIT_KFIFO(hw->l1_q);
 
 	for (i = 0; i < FRAME_BUFFERS; i++) {
 		hw->buffer_wrap[i] = i;
 	}
 
-	for (i = 0; i < VF_POOL_SIZE; i++) {
-		const struct vframe_s *vf = &hw->vfpool[i];
+	{
+		unsigned long nq_flags;
 
-		hw->vfpool[i].index = -1;
-		kfifo_put(&hw->newframe_q, vf);
+		spin_lock_irqsave(&hw->newframe_q_lock, nq_flags);
+		INIT_KFIFO(hw->newframe_q);
+		for (i = 0; i < VF_POOL_SIZE; i++) {
+			const struct vframe_s *vf = &hw->vfpool[i];
+
+			hw->vfpool[i].index = -1;
+			hw->vfpool[i].hdr10_l1_session = 0;
+			hw->vfpool[i].hdr10_l1_frame_id = 0;
+			kfifo_put(&hw->newframe_q, vf);
+		}
+		spin_unlock_irqrestore(&hw->newframe_q_lock, nq_flags);
 	}
 
 	ret = av1_local_init(hw);
+	if (ret == 0) {
+		smp_mb();
+		WRITE_ONCE(hw->vf_publish_closed, false);
+	}
 
 	if (force_pts_unstable) {
 		if (!hw->pts_unstable) {
@@ -9984,6 +10375,12 @@ static int vmav1_stop(struct AV1HW_s *hw)
 		hw->stat &= ~STAT_TIMER_ARM;
 	}
 
+	if (hw->m_ins_flag)
+		cancel_work_sync(&hw->work);
+	cancel_work_sync(&hw->set_clk_work);
+	hw->l1_dw_restore = false;
+	vav1_l1_stop_and_drain(hw, true);
+
 	if (hw->stat & STAT_VF_HOOK) {
 		if (!is_reset)
 			vf_notify_receiver(hw->provider_name,
@@ -9995,8 +10392,6 @@ static int vmav1_stop(struct AV1HW_s *hw)
 	}
 	av1_local_uninit(hw);
 	reset_process_time(hw);
-	cancel_work_sync(&hw->work);
-	cancel_work_sync(&hw->set_clk_work);
 	uninit_mmu_buffers(hw);
 	if (hw->fw)
 		vfree(hw->fw);
@@ -10028,6 +10423,18 @@ static int vav1_stop(struct AV1HW_s *hw)
 		hw->stat &= ~STAT_TIMER_ARM;
 	}
 
+	cancel_work_sync(&hw->set_clk_work);
+#ifdef MULTI_INSTANCE_SUPPORT
+	if (hw->m_ins_flag) {
+		cancel_work_sync(&hw->work);
+	} else
+		amhevc_disable();
+#else
+	amhevc_disable();
+#endif
+	hw->l1_dw_restore = false;
+	vav1_l1_stop_and_drain(hw, true);
+
 	if (hw->stat & STAT_VF_HOOK) {
 		if (!is_reset)
 			vf_notify_receiver(hw->provider_name,
@@ -10038,16 +10445,6 @@ static int vav1_stop(struct AV1HW_s *hw)
 		hw->stat &= ~STAT_VF_HOOK;
 	}
 	av1_local_uninit(hw);
-
-	cancel_work_sync(&hw->set_clk_work);
-#ifdef MULTI_INSTANCE_SUPPORT
-	if (hw->m_ins_flag) {
-		cancel_work_sync(&hw->work);
-	} else
-		amhevc_disable();
-#else
-	amhevc_disable();
-#endif
 	uninit_mmu_buffers(hw);
 
 	vfree(hw->fw);
@@ -10243,6 +10640,13 @@ static int amvdec_av1_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, pdata);
 #endif
 	hw->double_write_mode = double_write_mode;
+	hw->orig_double_write_mode = hw->double_write_mode;
+	hw->mem_map_mode = READ_ONCE(mem_map_mode) & 0x3;
+	spin_lock_init(&hw->newframe_q_lock);
+	spin_lock_init(&hw->l1_q_lock);
+	spin_lock_init(&hw->display_q_lock);
+	init_waitqueue_head(&hw->vf_pub_wq);
+	INIT_WORK(&hw->l1_work, vav1_l1_work);
 	hw->mmu_enable = 1;
 #ifdef AOM_AV1_MMU_DW
 	hw->dw_mmu_enable =
@@ -10966,9 +11370,12 @@ static void  av1_decode_ctx_reset(struct AV1HW_s *hw)
 		frame_bufs[i].ref_count		= 0;
 		frame_bufs[i].buf.vf_ref	= 0;
 		frame_bufs[i].buf.decode_idx	= 0;
-		frame_bufs[i].buf.cma_alloc_addr = 0;
-		frame_bufs[i].buf.index		= i;
-		frame_bufs[i].buf.BUF_index	= -1;
+		/* Native slots are still allocated. V4L capture binds new buffers. */
+		if (hw->is_used_v4l) {
+			frame_bufs[i].buf.cma_alloc_addr = 0;
+			frame_bufs[i].buf.index = i;
+			frame_bufs[i].buf.BUF_index = -1;
+		}
 		frame_bufs[i].buf.mv_buf_index	= -1;
 	}
 
@@ -10996,13 +11403,37 @@ static void  av1_decode_ctx_reset(struct AV1HW_s *hw)
 	hw->eos			= 0;
 }
 
+static bool vav1_pre_unreg_drain(struct vdec_s *vdec, bool wait_forever)
+{
+	struct AV1HW_s *hw = (struct AV1HW_s *)vdec->private;
+
+	if (!hw)
+		return true;
+	WRITE_ONCE(hw->vf_publish_closed, true);
+	smp_mb();
+	if (hw->stat & STAT_VDEC_RUN) {
+		amhevc_stop();
+		hw->stat &= ~STAT_VDEC_RUN;
+	}
+	if (hw->stat & STAT_TIMER_ARM) {
+		del_timer_sync(&hw->timer);
+		hw->stat &= ~STAT_TIMER_ARM;
+	}
+	if (hw->m_ins_flag)
+		cancel_work_sync(&hw->work);
+	cancel_work_sync(&hw->set_clk_work);
+	if (READ_ONCE(hw->l1_dw_enabled))
+		hw->l1_dw_restore = true;
+	return vav1_l1_stop_and_drain(hw, wait_forever);
+}
+
 static void reset(struct vdec_s *vdec)
 {
 	struct AV1HW_s *hw =
 		(struct AV1HW_s *)vdec->private;
+	bool had_l1 = READ_ONCE(hw->l1_dw_enabled) || hw->l1_dw_restore;
 
-	cancel_work_sync(&hw->work);
-	cancel_work_sync(&hw->set_clk_work);
+	hw->l1_dw_restore = false;
 
 	if (hw->stat & STAT_VDEC_RUN) {
 		amhevc_stop();
@@ -11014,6 +11445,9 @@ static void reset(struct vdec_s *vdec)
 		hw->stat &= ~STAT_TIMER_ARM;
 	}
 
+	cancel_work_sync(&hw->work);
+	cancel_work_sync(&hw->set_clk_work);
+	vav1_l1_stop_and_drain(hw, false);
 	reset_process_time(hw);
 
 	av1_bufmgr_ctx_reset(hw->pbi, &hw->av1_buffer_pool, &hw->common);
@@ -11022,6 +11456,23 @@ static void reset(struct vdec_s *vdec)
 	av1_local_uninit(hw);
 	if (vav1_local_init(hw) < 0)
 		av1_print(hw, 0, "%s local_init failed \r\n", __func__);
+	else if (had_l1 && (hw->l1_dw_ratio == 2 || hw->l1_dw_ratio == 4)) {
+		unsigned long l1_flags;
+		u32 sid = dv_hdr10_l1_session_begin();
+
+		spin_lock_irqsave(&hw->l1_q_lock, l1_flags);
+		if (sid != 0) {
+			hw->l1_session_id = sid;
+			hw->l1_frame_seq = 0;
+			hw->l1_dw_enabled = true;
+		} else {
+			hw->l1_dw_enabled = false;
+			hw->l1_session_id = 0;
+			hw->l1_dw_ratio = 0;
+			hw->double_write_mode = hw->orig_double_write_mode;
+		}
+		spin_unlock_irqrestore(&hw->l1_q_lock, l1_flags);
+	}
 
 	av1_decode_ctx_reset(hw);
 
@@ -11244,6 +11695,7 @@ static int ammvdec_av1_probe(struct platform_device *pdev)
 	pdata->run_ready = run_ready;
 	pdata->run = run;
 	pdata->reset = reset;
+	pdata->pre_unreg_drain = NULL;
 	pdata->irq_handler = av1_irq_cb;
 	pdata->threaded_irq_handler = av1_threaded_irq_cb;
 	pdata->dump_state = av1_dump_state;
@@ -11408,7 +11860,7 @@ static int ammvdec_av1_probe(struct platform_device *pdev)
 		if (get_config_int(pdata->config,
 			"parm_v4l_canvas_mem_mode",
 			&config_val) == 0)
-			hw->mem_map_mode = config_val;
+			hw->mem_map_mode = config_val & 0x3;
 
 		if (get_config_int(pdata->config,
 			"parm_v4l_low_latency_mode",
@@ -11502,11 +11954,25 @@ static int ammvdec_av1_probe(struct platform_device *pdev)
 #endif
 #endif
 	if (!hw->is_used_v4l) {
-		hw->mem_map_mode = mem_map_mode;
+		hw->mem_map_mode = READ_ONCE(mem_map_mode) & 0x3;
 	}
+	hw->orig_double_write_mode = hw->double_write_mode;
+	spin_lock_init(&hw->newframe_q_lock);
+	spin_lock_init(&hw->l1_q_lock);
+	spin_lock_init(&hw->display_q_lock);
+	init_waitqueue_head(&hw->vf_pub_wq);
+	INIT_WORK(&hw->l1_work, vav1_l1_work);
 	if (is_oversize(hw->max_pic_w, hw->max_pic_h)) {
 		pr_err("over size: %dx%d, probe failed\n",
 			hw->max_pic_w, hw->max_pic_h);
+		if (is_rdma_enable())
+			dma_free_coherent(amports_get_dma_device(), RDMA_SIZE, hw->rdma_adr, hw->rdma_phy_adr);
+		pdata->pre_unreg_drain = NULL;
+		pdata->private = NULL;
+		pdata->dec_status = NULL;
+		vfree(hw->pbi);
+		release_dblk_struct(hw);
+		vfree((void *)hw);
 		return -1;
 	}
 	if (force_bufspec) {
@@ -11581,7 +12047,11 @@ static int ammvdec_av1_probe(struct platform_device *pdev)
 		pr_err("av1 alloc bmmu box failed!!\n");
 		if (is_rdma_enable())
 			dma_free_coherent(amports_get_dma_device(), RDMA_SIZE, hw->rdma_adr, hw->rdma_phy_adr);
+		pdata->pre_unreg_drain = NULL;
+		pdata->private = NULL;
 		/* devm_kfree(&pdev->dev, (void *)hw); */
+		vfree(hw->pbi);
+		release_dblk_struct(hw);
 		vfree((void *)hw);
 		pdata->dec_status = NULL;
 		return -1;
@@ -11593,7 +12063,11 @@ static int ammvdec_av1_probe(struct platform_device *pdev)
 			&hw->cma_alloc_addr);
 	if (ret < 0) {
 		uninit_mmu_buffers(hw);
+		pdata->pre_unreg_drain = NULL;
+		pdata->private = NULL;
 		/* devm_kfree(&pdev->dev, (void *)hw); */
+		vfree(hw->pbi);
+		release_dblk_struct(hw);
 		vfree((void *)hw);
 		pdata->dec_status = NULL;
 		return ret;
@@ -11618,7 +12092,11 @@ static int ammvdec_av1_probe(struct platform_device *pdev)
 		av1_print(hw, 0, "\namvdec_av1 init failed.\n");
 		av1_local_uninit(hw);
 		uninit_mmu_buffers(hw);
+		pdata->pre_unreg_drain = NULL;
+		pdata->private = NULL;
 		/* devm_kfree(&pdev->dev, (void *)hw); */
+		vfree(hw->pbi);
+		release_dblk_struct(hw);
 		vfree((void *)hw);
 		pdata->dec_status = NULL;
 		return -ENODEV;
@@ -11633,6 +12111,7 @@ static int ammvdec_av1_probe(struct platform_device *pdev)
 					| CORE_MASK_COMBINE);
 
 	hw->pic_list_init_done2 = true;
+	pdata->pre_unreg_drain = vav1_pre_unreg_drain;
 	return 0;
 }
 
@@ -11670,6 +12149,8 @@ static int ammvdec_av1_remove(struct platform_device *pdev)
 		   hw->pts_missed, hw->pts_hit, hw->frame_dur);
 #endif
 	/* devm_kfree(&pdev->dev, (void *)hw); */
+	vdec->pre_unreg_drain = NULL;
+	vdec->private = NULL;
 	vfree(hw->pbi);
 	release_dblk_struct(hw);
 	vfree((void *)hw);
@@ -11761,6 +12242,10 @@ static int __init amvdec_av1_driver_init_module(void)
 	slice_parse_begin = 0;
 	step = 0;
 	buf_alloc_size = 0;
+	vav1_l1_wq = alloc_workqueue("vav1_l1_wq",
+				     WQ_HIGHPRI | WQ_UNBOUND, 1);
+	if (!vav1_l1_wq)
+		pr_warn("vav1: failed to create vav1_l1_wq\n");
 #ifdef MULTI_INSTANCE_SUPPORT
 	if (platform_driver_register(&ammvdec_av1_driver))
 		pr_err("failed to register ammvdec_av1 driver\n");
@@ -11805,6 +12290,10 @@ static void __exit amvdec_av1_driver_remove_module(void)
 	platform_driver_unregister(&ammvdec_av1_driver);
 #endif
 	platform_driver_unregister(&amvdec_av1_driver);
+	if (vav1_l1_wq) {
+		destroy_workqueue(vav1_l1_wq);
+		vav1_l1_wq = NULL;
+	}
 }
 
 /****************************************/

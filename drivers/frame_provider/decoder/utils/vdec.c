@@ -83,6 +83,7 @@
 #include "vdec_power_ctrl.h"
 
 static DEFINE_MUTEX(vdec_mutex);
+static DEFINE_MUTEX(vdec_run_mutex);
 
 #define MC_SIZE (4096 * 4)
 #define CMA_ALLOC_SIZE SZ_64M
@@ -1139,6 +1140,8 @@ struct vdec_s *vdec_create(struct stream_port_s *port,
 		vdec->sys_info = &vdec->sys_info_store;
 
 		INIT_LIST_HEAD(&vdec->list);
+		init_completion(&vdec->inactive_done);
+		complete_all(&vdec->inactive_done);
 
 		atomic_inc(&vdec_core->vdec_nr);
 #ifdef CONFIG_AMLOGIC_V4L_VIDEO3
@@ -1237,7 +1240,7 @@ EXPORT_SYMBOL(vdec_set_status);
 void vdec_set_next_status(struct vdec_s *vdec, int status)
 {
 	//trace_vdec_set_next_status(vdec, status);/*DEBUG_TMP*/
-	vdec->next_status = status;
+	WRITE_ONCE(vdec->next_status, status);
 }
 EXPORT_SYMBOL(vdec_set_next_status);
 
@@ -1970,7 +1973,8 @@ void vdec_save_input_context(struct vdec_s *vdec)
 				? vdec
 				: vdec->master;
 
-			master->input.last_swap_slave = (master->slave == vdec);
+			if (master)
+				master->input.last_swap_slave = (master->slave == vdec);
 		}
 	}
 }
@@ -2151,13 +2155,13 @@ int vdec_connect(struct vdec_s *vdec)
 	vdec_set_status(vdec, VDEC_STATUS_CONNECTED);
 	vdec_set_next_status(vdec, VDEC_STATUS_CONNECTED);
 
-	init_completion(&vdec->inactive_done);
+	reinit_completion(&vdec->inactive_done);
 
 	if (vdec->slave) {
 		vdec_set_status(vdec->slave, VDEC_STATUS_CONNECTED);
 		vdec_set_next_status(vdec->slave, VDEC_STATUS_CONNECTED);
 
-		init_completion(&vdec->slave->inactive_done);
+		reinit_completion(&vdec->slave->inactive_done);
 	}
 
 	mutex_lock(&vdec_mutex);
@@ -2182,15 +2186,16 @@ EXPORT_SYMBOL(vdec_connect);
 /* remove vdec from vdec_core scheduling */
 int vdec_disconnect(struct vdec_s *vdec)
 {
+	struct vdec_s *peer = vdec->slave ? vdec->slave : vdec->master;
+
 #ifdef CONFIG_AMLOGIC_MEDIA_MULTI_DEC
 	vdec_profile(vdec, VDEC_PROFILE_EVENT_DISCONNECT);
 #endif
 	//trace_vdec_disconnect(vdec);/*DEBUG_TMP*/
 
-	if ((vdec->status != VDEC_STATUS_CONNECTED) &&
-		(vdec->status != VDEC_STATUS_ACTIVE)) {
+	if (completion_done(&vdec->inactive_done) &&
+	    (!peer || completion_done(&peer->inactive_done)))
 		return 0;
-	}
 	mutex_lock(&vdec_mutex);
 	/*
 	 *when a vdec is under the management of scheduler
@@ -2198,10 +2203,8 @@ int vdec_disconnect(struct vdec_s *vdec)
 	 */
 	vdec_set_next_status(vdec, VDEC_STATUS_DISCONNECTED);
 
-	if (vdec->slave)
-		vdec_set_next_status(vdec->slave, VDEC_STATUS_DISCONNECTED);
-	else if (vdec->master)
-		vdec_set_next_status(vdec->master, VDEC_STATUS_DISCONNECTED);
+	if (peer)
+		vdec_set_next_status(peer, VDEC_STATUS_DISCONNECTED);
 	mutex_unlock(&vdec_mutex);
 	up(&vdec_core->sem);
 
@@ -2209,32 +2212,14 @@ int vdec_disconnect(struct vdec_s *vdec)
 		msecs_to_jiffies(2000)))
 		goto discon_timeout;
 
-	if (vdec->slave) {
-		if(!wait_for_completion_timeout(&vdec->slave->inactive_done,
-			msecs_to_jiffies(2000)))
-			goto discon_timeout;
-	} else if (vdec->master) {
-		if(!wait_for_completion_timeout(&vdec->master->inactive_done,
-			msecs_to_jiffies(2000)))
-			goto discon_timeout;
-	}
+	if (peer && !wait_for_completion_timeout(&peer->inactive_done,
+						msecs_to_jiffies(2000)))
+		goto discon_timeout;
 
 	return 0;
 discon_timeout:
 	pr_err("%s timeout!!! status: 0x%x\n", __func__, vdec->status);
-	if (vdec->status == VDEC_STATUS_ACTIVE) {
-		if (vdec->input.target == VDEC_INPUT_TARGET_VLD) {
-			amvdec_stop();
-			WRITE_VREG(ASSIST_MBOX1_MASK, 0);
-			vdec_free_irq(VDEC_IRQ_1, NULL);
-		} else if (vdec->input.target == VDEC_INPUT_TARGET_HEVC) {
-			amhevc_stop();
-			WRITE_VREG(HEVC_ASSIST_MBOX0_IRQ_REG, 0);
-			vdec_free_irq(VDEC_IRQ_0, NULL);
-		}
-	}
-
-	return 0;
+	return -ETIMEDOUT;
 }
 EXPORT_SYMBOL(vdec_disconnect);
 
@@ -2242,6 +2227,17 @@ EXPORT_SYMBOL(vdec_disconnect);
 int vdec_destroy(struct vdec_s *vdec)
 {
 	//trace_vdec_destroy(vdec);/*DEBUG_TMP*/
+
+	if (vdec->master) {
+		if (vdec->master->slave == vdec)
+			vdec->master->slave = NULL;
+		vdec->master = NULL;
+	}
+	if (vdec->slave) {
+		if (vdec->slave->master == vdec)
+			vdec->slave->master = NULL;
+		vdec->slave = NULL;
+	}
 
 	vdec_input_release(&vdec->input);
 
@@ -2428,10 +2424,12 @@ s32 vdec_init(struct vdec_s *vdec, int is_4k)
 
 			goto error;
 		}
+		vdec->owns_vbuf = true;
 
 		if (vdec->slave) {
 			memcpy(&vdec->slave->vbuf, &vdec->vbuf,
 				sizeof(vdec->vbuf));
+			vdec->slave->owns_vbuf = false;
 		}
 	}
 
@@ -2443,6 +2441,7 @@ s32 vdec_init(struct vdec_s *vdec, int is_4k)
 
 	if (IS_ERR(p->dev)) {
 		r = PTR_ERR(p->dev);
+		p->dev = NULL;
 		pr_err("vdec: Decoder device %s register failed (%d)\n",
 			dev_name, r);
 
@@ -2862,6 +2861,129 @@ static void vdec_userdata_ctx_release(struct vdec_s *vdec)
 	return;
 }
 
+/* Synchronize hard and threaded decoder IRQs before tearing down or resetting. */
+static void vdec_sync_irq(struct vdec_s *vdec)
+{
+	if (!vdec || !vdec_core)
+		return;
+	if (vdec->input.target == VDEC_INPUT_TARGET_HEVC) {
+		if (vdec_core->isr_context[VDEC_IRQ_0].irq > 0)
+			synchronize_irq(vdec_core->isr_context[VDEC_IRQ_0].irq);
+		if (vdec_core->isr_context[VDEC_IRQ_HEVC_BACK].irq > 0)
+			synchronize_irq(vdec_core->isr_context[VDEC_IRQ_HEVC_BACK].irq);
+	} else if (vdec->input.target == VDEC_INPUT_TARGET_VLD) {
+		if (vdec_core->isr_context[VDEC_IRQ_1].irq > 0)
+			synchronize_irq(vdec_core->isr_context[VDEC_IRQ_1].irq);
+	}
+}
+
+static bool vdec_stop_sync_drain_one(struct vdec_s *vdec, bool wait_forever)
+{
+	u32 wcount = 0;
+	bool drained = true;
+
+	if (!vdec)
+		return true;
+	vdec_sync_irq(vdec);
+	while (vdec->irq_cnt > vdec->irq_thread_cnt) {
+		if ((wcount & 0x1f) == 0)
+			pr_debug("%s vdec[%lx]: %lld > %lld, loop %u times\n",
+				__func__, (ulong)vdec, vdec->irq_cnt,
+				vdec->irq_thread_cnt, wcount);
+		if (++wcount > 1000)
+			break;
+		usleep_range(500, 1000);
+	}
+	if (vdec->pre_unreg_drain)
+		drained &= vdec->pre_unreg_drain(vdec, wait_forever);
+	if (!wait_forever && vdec->irq_cnt > vdec->irq_thread_cnt)
+		drained = false;
+	return drained;
+}
+
+static bool vdec_stop_sync_drain(struct vdec_s *vdec)
+{
+	bool drained;
+
+	if (vdec_disconnect(vdec))
+		return false;
+	drained = vdec_stop_sync_drain_one(vdec, false);
+	if (vdec->slave)
+		drained &= vdec_stop_sync_drain_one(vdec->slave, false);
+	return drained;
+}
+
+static void vdec_stop_timed_out_core(struct vdec_s *vdec)
+{
+	if (!vdec || READ_ONCE(vdec->status) != VDEC_STATUS_ACTIVE)
+		return;
+	if (vdec->input.target == VDEC_INPUT_TARGET_VLD) {
+		amvdec_stop();
+		WRITE_VREG(ASSIST_MBOX1_MASK, 0);
+	} else if (vdec->input.target == VDEC_INPUT_TARGET_HEVC) {
+		amhevc_stop();
+		WRITE_VREG(HEVC_ASSIST_MBOX0_MASK, 0);
+	}
+}
+
+static void vdec_finish_stopped_run(struct vdec_s *vdec)
+{
+	if (!vdec)
+		return;
+	if (vdec->status == VDEC_STATUS_ACTIVE) {
+		vdec->active_mask = 0;
+		vdec_set_status(vdec, VDEC_STATUS_CONNECTED);
+	}
+	vdec->release_stopping = false;
+}
+
+static void vdec_release_drain(struct vdec_s *vdec, struct vdec_s *peer)
+{
+	const bool timed_out = vdec_disconnect(vdec) != 0;
+
+	if (timed_out) {
+		/* Wait out any already selected launch and keep its core reserved
+		 * until the hardware, IRQ and decoder workers have stopped. */
+		mutex_lock(&vdec_run_mutex);
+		mutex_lock(&vdec_mutex);
+		vdec->release_stopping = vdec->status == VDEC_STATUS_ACTIVE;
+		if (peer)
+			peer->release_stopping = peer->status == VDEC_STATUS_ACTIVE;
+		mutex_unlock(&vdec_mutex);
+		mutex_unlock(&vdec_run_mutex);
+		vdec_stop_timed_out_core(vdec);
+		vdec_stop_timed_out_core(peer);
+	}
+	vdec_stop_sync_drain_one(vdec, true);
+	vdec_stop_sync_drain_one(peer, true);
+	if (timed_out) {
+		/* A canceled decoder worker may no longer report run completion. */
+		mutex_lock(&vdec_mutex);
+		vdec_finish_stopped_run(vdec);
+		vdec_finish_stopped_run(peer);
+		mutex_unlock(&vdec_mutex);
+		up(&vdec_core->sem);
+		wait_for_completion(&vdec->inactive_done);
+		if (peer)
+			wait_for_completion(&peer->inactive_done);
+		vdec_sync_irq(vdec);
+		vdec_sync_irq(peer);
+	}
+}
+
+void vdec_prepare_dual_release(struct vdec_s *master, struct vdec_s *slave)
+{
+	/* Keep master <-> slave links intact while disconnecting scheduler and
+	 * draining both instances so in-flight scheduler/context-save never sees
+	 * a NULL peer, then unlink both directions before releasing either instance. */
+	vdec_release_drain(master, slave);
+	if (master && master->slave == slave)
+		master->slave = NULL;
+	if (slave && slave->master == master)
+		slave->master = NULL;
+}
+EXPORT_SYMBOL(vdec_prepare_dual_release);
+
 /* vdec_create/init/release/destroy are applied to both dual running decoders
  */
 void vdec_release(struct vdec_s *vdec)
@@ -2879,7 +3001,7 @@ void vdec_release(struct vdec_s *vdec)
 #endif
 	/* When release, userspace systemctl need this duration 0 event */
 	vframe_rate_uevent(0);
-	vdec_disconnect(vdec);
+	vdec_release_drain(vdec, vdec->slave ? vdec->slave : vdec->master);
 
 	if (vdec->vframe_provider.name) {
 		if (!vdec_single(vdec)) {
@@ -2931,8 +3053,10 @@ void vdec_release(struct vdec_s *vdec)
 	/*Check if the vdec still in connected list, if yes, delete it*/
 	vdec_connect_list_force_clear(vdec_core, vdec);
 
-	if (vdec->vbuf.ops && !vdec->master)
+	if (vdec->vbuf.ops && vdec->owns_vbuf) {
+		vdec->owns_vbuf = false;
 		vdec->vbuf.ops->release(&vdec->vbuf);
+	}
 
 
 	pr_debug("vdec_release instance %p, total %d id = %d\n", vdec,
@@ -2967,7 +3091,11 @@ int vdec_reset(struct vdec_s *vdec)
 {
 	//trace_vdec_reset(vdec); /*DEBUG_TMP*/
 
-	vdec_disconnect(vdec);
+	if (!vdec_stop_sync_drain(vdec)) {
+		pr_err("%s: vdec[%lx] still active after disconnect/drain, aborting reset\n",
+			__func__, (ulong)vdec);
+		return -EBUSY;
+	}
 
 	if (vdec->vframe_provider.name)
 		vf_unreg_provider(&vdec->vframe_provider);
@@ -3010,7 +3138,11 @@ int vdec_v4l2_reset(struct vdec_s *vdec, int flag)
 {
 	//trace_vdec_reset(vdec); /*DEBUG_TMP*/
 	pr_debug("vdec_v4l2_reset %d\n", flag);
-	vdec_disconnect(vdec);
+	if (!vdec_stop_sync_drain(vdec)) {
+		pr_err("%s: vdec[%lx] still active after disconnect/drain (flag=%d), aborting reset\n",
+			__func__, (ulong)vdec, flag);
+		return -EBUSY;
+	}
 	if (flag != 2) {
 		if (vdec->vframe_provider.name)
 			vf_unreg_provider(&vdec->vframe_provider);
@@ -3286,8 +3418,9 @@ unsigned long vdec_ready_to_run(struct vdec_s *vdec, unsigned long mask)
 	if (vdec->irq_cnt > vdec->irq_thread_cnt)
 		return false;
 
-	if ((vdec->status != VDEC_STATUS_CONNECTED) &&
-	    (vdec->status != VDEC_STATUS_ACTIVE))
+	if (READ_ONCE(vdec->next_status) == VDEC_STATUS_DISCONNECTED ||
+	    (vdec->status != VDEC_STATUS_CONNECTED &&
+	     vdec->status != VDEC_STATUS_ACTIVE))
 		return false;
 
 	if (!vdec->run_ready)
@@ -3466,6 +3599,8 @@ static int vdec_core_thread(void *data)
 			unsigned long mask = vdec->sched_mask &
 				(vdec->active_mask ^ vdec->sched_mask);
 
+			if (vdec->release_stopping)
+				continue;
 			vdec_route_interrupt(vdec, mask, false);
 
 #ifdef VDEC_DEBUG_SUPPORT
@@ -3516,7 +3651,8 @@ static int vdec_core_thread(void *data)
 		flags = vdec_core_lock(vdec_core);
 		list_for_each_entry_safe(vdec, tmp,
 			&core->connected_vdec_list, list) {
-			if ((vdec->status == VDEC_STATUS_CONNECTED) &&
+			if (!vdec->release_stopping &&
+			    (vdec->status == VDEC_STATUS_CONNECTED) &&
 			    (vdec->next_status == VDEC_STATUS_DISCONNECTED)) {
 				if (core->parallel_dec == 1) {
 					if (vdec_core->active_hevc == vdec)
@@ -3590,6 +3726,11 @@ static int vdec_core_thread(void *data)
 				vdec = NULL;
 		}
 
+		mutex_lock(&vdec_run_mutex);
+		if (vdec && READ_ONCE(vdec->next_status) == VDEC_STATUS_DISCONNECTED) {
+			vdec = NULL;
+			up(&core->sem);
+		}
 		worker = vdec;
 
 		if (vdec) {
@@ -3642,13 +3783,14 @@ static int vdec_core_thread(void *data)
 			} else
 				up(&core->sem);
 		}
+		mutex_unlock(&vdec_run_mutex);
 
 		/* remove disconnected decoder from active list */
 		list_for_each_entry_safe(vdec, tmp, &disconnecting_list, list) {
 			list_del(&vdec->list);
 			vdec_set_status(vdec, VDEC_STATUS_DISCONNECTED);
 			/*core->last_vdec = NULL;*/
-			complete(&vdec->inactive_done);
+			complete_all(&vdec->inactive_done);
 		}
 
 		/* if there is no new work scheduled and nothing

@@ -625,8 +625,10 @@ static void video_port_release(struct port_priv_s *priv,
 		if (fcc_enable & 0x1)
 			amstream_fcc_release_one_slot(vdec);
 #endif
-		if (vdec->slave)
+		if (vdec->slave) {
 			slave = vdec->slave;
+			vdec_prepare_dual_release(vdec, slave);
+		}
 		vdec_release(vdec);
 		if (slave)
 			vdec_release(slave);
@@ -733,8 +735,12 @@ static int video_port_init(struct port_priv_s *priv,
 
 	return 0;
 err:
-	if (vdec->slave)
-		vdec_release(vdec->slave);
+	if (vdec->slave) {
+		struct vdec_s *slave = vdec->slave;
+
+		vdec_prepare_dual_release(vdec, slave);
+		vdec_release(slave);
+	}
 
 	vdec_release(vdec);
 

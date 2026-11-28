@@ -207,21 +207,15 @@ static void stream_buffer_release(struct stream_buf_s *stbuf)
 
 static int get_free_space(struct stream_buf_s *stbuf)
 {
+	u32 rp = smp_load_acquire(&stbuf->buf_rp);
+	u32 wp = smp_load_acquire(&stbuf->buf_wp);
 	u32 len = stbuf->buf_size;
-	int idle = 0;
 
-	if (!atomic_read(&stbuf->payload) && (stbuf->buf_rp == stbuf->buf_wp))
-		idle = len;
-	else if (stbuf->buf_wp > stbuf->buf_rp)
-		idle = len - (stbuf->buf_wp - stbuf->buf_rp);
-	else if (stbuf->buf_wp < stbuf->buf_rp)
-		idle = stbuf->buf_rp - stbuf->buf_wp;
-
-	/*pr_info("[%d]: wp: %x, rp: %x, payload: %d, free space: %d\n",
-		stbuf->id, stbuf->buf_wp, stbuf->buf_rp,
-		atomic_read(&stbuf->payload), idle);*/
-
-	return idle;
+	if (wp == rp)
+		return atomic_read(&stbuf->payload) ? 0 : len;
+	if (wp > rp)
+		return len - (wp - rp);
+	return rp - wp;
 }
 
 static int aml_copy_from_user(void *to, const void *from, ulong n)
@@ -294,7 +288,7 @@ static int rb_push_data(struct stream_buf_s *stbuf, const u8 *in, u32 size)
 	stbuf->ops->set_wp(stbuf, (wp + len >= ep) ?
 		stbuf->buf_start : (wp + len));
 
-	if (stbuf->buf_wp == stbuf->buf_rp) {
+	if (stbuf->buf_wp == smp_load_acquire(&stbuf->buf_rp)) {
 		pr_debug("[%d]: stream buffer is full, payload: %d\n",
 			stbuf->id, atomic_read(&stbuf->payload));
 	}
@@ -318,32 +312,32 @@ static int stream_buffer_write_inner(struct stream_buf_s *stbuf,
 
 static u32 stream_buffer_get_wp(struct stream_buf_s *stbuf)
 {
-	return stbuf->buf_wp;
+	return smp_load_acquire(&stbuf->buf_wp);
 }
 
 static void stream_buffer_set_wp(struct stream_buf_s *stbuf, u32 val)
 {
-	int len = (val >= stbuf->buf_wp) ? (val - stbuf->buf_wp) :
-		(stbuf->buf_size - stbuf->buf_wp + val);
-
-	stbuf->buf_wp = val;
-	vdec_set_vld_wp(container_of(stbuf, struct vdec_s, vbuf), stbuf->buf_wp);
+	u32 old = READ_ONCE(stbuf->buf_wp);
+	u32 len = val >= old ? val - old : stbuf->buf_size - old + val;
 
 	atomic_add(len, &stbuf->payload);
+	/* Expose bytes to the scheduled consumer after the producer DMA sync. */
+	smp_store_release(&stbuf->buf_wp, val);
+	vdec_set_vld_wp(container_of(stbuf, struct vdec_s, vbuf), val);
 }
 
 static u32 stream_buffer_get_rp(struct stream_buf_s *stbuf)
 {
-	return stbuf->buf_rp;
+	return smp_load_acquire(&stbuf->buf_rp);
 }
 
 static void stream_buffer_set_rp(struct stream_buf_s *stbuf, u32 val)
 {
-	int len = (val >= stbuf->buf_rp) ? (val - stbuf->buf_rp) :
-		(stbuf->buf_size - stbuf->buf_rp  + val);
+	u32 old = READ_ONCE(stbuf->buf_rp);
+	u32 len = val >= old ? val - old : stbuf->buf_size - old + val;
 
-	stbuf->buf_rp = val;
 	atomic_sub(len, &stbuf->payload);
+	smp_store_release(&stbuf->buf_rp, val);
 }
 
 static struct stream_buf_ops stream_buffer_ops = {

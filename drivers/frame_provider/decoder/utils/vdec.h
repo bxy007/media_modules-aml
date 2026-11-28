@@ -504,6 +504,9 @@ extern void vdec_set_prepare_level(struct vdec_s *vdec, int level);
 extern int vdec_set_input_buffer(struct vdec_s *vdec, u32 start, u32 size);
 
 /* check if decoder can get more input */
+u32 vdec_stream_get_wp(struct vdec_s *vdec);
+u32 vdec_stream_get_rp(struct vdec_s *vdec);
+u32 vdec_stream_get_level(struct vdec_s *vdec);
 extern bool vdec_has_more_input(struct vdec_s *vdec);
 
 /* allocate input chain

@@ -1221,6 +1221,7 @@ struct PIC_s {
 	/*buffer */
 	unsigned int header_adr;
 	unsigned char dv_enhance_exist;
+	bool fel_el_hole;
 	u32 sei_present_flag;
 	char *aux_data_buf;
 	int aux_data_size;
@@ -1320,6 +1321,7 @@ struct tile_s {
 #define DEC_RESULT_FORCE_EXIT 10
 #define DEC_RESULT_FREE_CANVAS 11
 #define DEC_RESULT_DISCARD_DATA 12
+#define FEL_EL_LEADING_HOLE_CAP 16
 
 static void vh265_work(struct work_struct *work);
 static void vh265_timeout_work(struct work_struct *work);
@@ -1389,6 +1391,13 @@ struct vh265_l1_item {
 
 #define VH265_L1_BACKLOG_SKIP_THRESH 4
 
+struct hevc_dv_picture_id {
+	int slot;
+	int decode_idx;
+	int poc;
+	bool valid;
+};
+
 struct hevc_state_s {
 
 	struct platform_device *platform_dev;
@@ -1415,6 +1424,15 @@ struct hevc_state_s {
 	unsigned char bypass_dvenl;
 	bool fel_require_pair;
 	bool fel_pair_started;
+	bool fel_el_seen_picture;
+	bool fel_el_leading;
+	u8 fel_el_leading_holes;
+	struct hevc_dv_picture_id fel_el_completed;
+	bool fel_el_seen_picture_bak;
+	bool fel_el_leading_bak;
+	u8 fel_el_leading_holes_bak;
+	/* The BL records the handoff; the EL copies it only on first-slice acceptance. */
+	struct hevc_dv_picture_id dv_handoff, dv_pending;
 
 	unsigned char start_parser_type;
 
@@ -2064,6 +2082,225 @@ static void hevc_init_pic_decode_state(struct hevc_state_s *hevc, struct PIC_s *
 static void hevc_invalidate_pic_state_cache(struct hevc_state_s *hevc);
 static void hevc_invalidate_pic_caches(struct hevc_state_s *hevc);
 
+static void check_pic_decoded_error(struct hevc_state_s *hevc, int decoded_lcu);
+
+static bool hevc_native_fel_el(struct vdec_s *vdec)
+{
+	struct hevc_state_s *bl;
+
+	if (!vdec || !vdec->master || !vdec_stream_based(vdec) ||
+	    !vdec_stream_based(vdec->master))
+		return false;
+	bl = vdec->master->private;
+	return bl && bl->fel_require_pair && !bl->bypass_dvenl && !bl->enable_fence;
+}
+
+/* The paired instances own the same HEVC core in turn. The queue lock also
+ * serializes publication with the BL provider's aux-data reader.
+ */
+static struct hevc_dv_picture_id hevc_dv_picture_identity(struct PIC_s *pic)
+{
+	struct hevc_dv_picture_id id = { 0 };
+
+	if (pic) {
+		id.slot = pic->index;
+		id.decode_idx = pic->decode_idx;
+		id.poc = pic->POC;
+		id.valid = true;
+	}
+	return id;
+}
+
+static struct PIC_s *hevc_dv_current_picture(struct hevc_state_s *hevc,
+					    const struct hevc_dv_picture_id *id)
+{
+	struct PIC_s *pic = hevc->cur_pic;
+
+	if (!id->valid || !pic || id->slot < 0 || id->slot >= MAX_REF_PIC_NUM ||
+	    hevc->m_PIC[id->slot] != pic || pic->index != id->slot ||
+	    pic->decode_idx != id->decode_idx || pic->POC != id->poc ||
+	    pic->POC == INVALID_POC || pic->output_ready || pic->vf_ref)
+		return NULL;
+	return pic;
+}
+
+static void hevc_dv_bl_handoff(struct hevc_state_s *bl)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&bl->queue_lock, flags);
+	bl->dv_handoff = hevc_dv_picture_identity(bl->cur_pic);
+	spin_unlock_irqrestore(&bl->queue_lock, flags);
+}
+
+static void hevc_dv_el_associate(struct hevc_state_s *hevc, struct vdec_s *vdec)
+{
+	struct hevc_state_s *bl;
+	struct PIC_s *pic;
+	unsigned long flags;
+
+	if (!vdec->master || !vdec_stream_based(vdec))
+		return;
+	bl = vdec->master->private;
+	if (!bl)
+		return;
+
+	spin_lock_irqsave(&bl->queue_lock, flags);
+	pic = hevc_dv_current_picture(bl, &bl->dv_handoff);
+	if (pic && !pic->dv_enhance_exist && !pic->fel_el_hole)
+		hevc->dv_pending = bl->dv_handoff;
+	spin_unlock_irqrestore(&bl->queue_lock, flags);
+}
+
+/* Caller holds the paired BL queue lock. */
+static void hevc_fel_el_note_picture(struct hevc_state_s *hevc)
+{
+	int type = hevc->m_nalUnitType;
+
+	if (type >= NAL_UNIT_CODED_SLICE_BLA && type <= NAL_UNIT_CODED_SLICE_CRA) {
+		hevc->fel_el_leading = type <= NAL_UNIT_CODED_SLICE_BLA_N_LP ||
+			(!hevc->fel_el_seen_picture && type == NAL_UNIT_CODED_SLICE_CRA);
+		hevc->fel_el_leading_holes = 0;
+	} else if (type < NAL_UNIT_CODED_SLICE_RADL_N) {
+		hevc->fel_el_leading = false;
+		hevc->fel_el_leading_holes = 0;
+	}
+	hevc->fel_el_seen_picture = true;
+	hevc->fel_el_completed = hevc_dv_picture_identity(hevc->cur_pic);
+}
+
+static void hevc_dv_el_complete(struct hevc_state_s *hevc, struct vdec_s *vdec)
+{
+	struct hevc_dv_picture_id pending = hevc->dv_pending;
+	struct hevc_state_s *bl;
+	struct PIC_s *pic;
+	unsigned long flags;
+	int lcu;
+
+	if (!pending.valid)
+		return;
+	hevc->dv_pending.valid = false;
+	if (!vdec->master || !hevc->cur_pic || hevc->decoding_pic != hevc->cur_pic)
+		return;
+
+	lcu = READ_VREG(HEVC_PARSER_LCU_START) & 0xffffff;
+	if (hevc->lcu_total <= 0 || lcu != hevc->lcu_total - 1)
+		return;
+	check_pic_decoded_error(hevc, lcu);
+	if (should_skip_display(hevc, hevc->cur_pic))
+		return;
+
+	bl = vdec->master->private;
+	if (!bl)
+		return;
+	spin_lock_irqsave(&bl->queue_lock, flags);
+	pic = hevc_dv_current_picture(bl, &pending);
+	if (pic && hevc_dv_current_picture(bl, &bl->dv_handoff) == pic && !pic->fel_el_hole) {
+		pic->dv_enhance_exist = 1;
+		bl->dv_handoff.valid = false;
+		if (hevc_native_fel_el(vdec))
+			hevc_fel_el_note_picture(hevc);
+	}
+	spin_unlock_irqrestore(&bl->queue_lock, flags);
+}
+
+static void hevc_dv_el_slice_result(struct hevc_state_s *hevc,
+				      struct vdec_s *vdec, int result,
+				      bool first_segment)
+{
+	if (result != HEVC_SLICE_HDR_OK) {
+		hevc->dv_pending.valid = false;
+		return;
+	}
+
+	if (hevc->new_pic && first_segment && hevc->slice_segment_addr == 0 &&
+	    hevc->cur_pic) {
+		hevc->dv_pending.valid = false;
+		hevc_dv_el_associate(hevc, vdec);
+	}
+}
+
+static bool hevc_fel_bl_no_switch(struct hevc_state_s *bl, struct vdec_s *vdec, int lcu)
+{
+	struct hevc_state_s *el;
+	struct hevc_dv_picture_id id;
+	struct PIC_s *pic;
+	unsigned long flags;
+	bool leading;
+
+	if (!vdec->slave || !hevc_native_fel_el(vdec->slave))
+		return false;
+	el = vdec->slave->private;
+	if (!el)
+		return false;
+
+	spin_lock_irqsave(&bl->queue_lock, flags);
+	bl->dv_handoff.valid = false;
+	/* The display cap never releases the EL's reference pictures. */
+	leading = el->fel_el_leading;
+	pic = bl->decoding_pic;
+	if (leading && el->fel_el_leading_holes < FEL_EL_LEADING_HOLE_CAP &&
+	    pic && bl->lcu_total > 0 && lcu == bl->lcu_total - 1) {
+		id = hevc_dv_picture_identity(pic);
+		if (hevc_dv_current_picture(bl, &id) == pic && pic->POC == bl->curr_POC &&
+		    !pic->dv_enhance_exist && !pic->fel_el_hole) {
+			pic->fel_el_hole = true;
+			el->fel_el_leading_holes++;
+		}
+	}
+	spin_unlock_irqrestore(&bl->queue_lock, flags);
+	return leading;
+}
+
+/* Caller holds the paired BL queue lock, or owns the stopped instance. */
+static void hevc_fel_clear_el_window(struct hevc_state_s *el)
+{
+	el->fel_el_seen_picture = false;
+	el->fel_el_leading = false;
+	el->fel_el_leading_holes = 0;
+}
+
+static void hevc_fel_el_sequence_end(struct hevc_state_s *el, struct vdec_s *vdec,
+				     bool drained)
+{
+	struct hevc_state_s *bl;
+	unsigned long flags;
+
+	if (!hevc_native_fel_el(vdec))
+		return;
+	bl = vdec->master->private;
+	spin_lock_irqsave(&bl->queue_lock, flags);
+	hevc_fel_clear_el_window(el);
+	if (drained)
+		el->fel_el_completed.valid = false;
+	spin_unlock_irqrestore(&bl->queue_lock, flags);
+}
+
+static void hevc_fel_el_checkpoint(struct hevc_state_s *el, bool restore)
+{
+	struct vdec_s *vdec;
+	struct hevc_state_s *bl;
+	unsigned long flags;
+
+	if (!el->m_ins_flag)
+		return;
+	vdec = hw_to_vdec(el);
+	if (!hevc_native_fel_el(vdec))
+		return;
+	bl = vdec->master->private;
+	spin_lock_irqsave(&bl->queue_lock, flags);
+	if (restore) {
+		el->fel_el_seen_picture = el->fel_el_seen_picture_bak;
+		el->fel_el_leading = el->fel_el_leading_bak;
+		el->fel_el_leading_holes = el->fel_el_leading_holes_bak;
+	} else {
+		el->fel_el_seen_picture_bak = el->fel_el_seen_picture;
+		el->fel_el_leading_bak = el->fel_el_leading;
+		el->fel_el_leading_holes_bak = el->fel_el_leading_holes;
+	}
+	spin_unlock_irqrestore(&bl->queue_lock, flags);
+}
+
 static void backup_decode_state(struct hevc_state_s *hevc)
 {
 	hevc->m_pocRandomAccess_bak = hevc->m_pocRandomAccess;
@@ -2075,11 +2312,15 @@ static void backup_decode_state(struct hevc_state_s *hevc)
 	hevc->rps_set_id_bak = hevc->rps_set_id;
 	hevc->pic_decoded_lcu_idx_bak = hevc->pic_decoded_lcu_idx;
 	hevc->decode_idx_bak = hevc->decode_idx;
+	hevc_fel_el_checkpoint(hevc, false);
 }
 
 static void restore_decode_state(struct hevc_state_s *hevc)
 {
 	struct vdec_s *vdec = hw_to_vdec(hevc);
+
+	hevc->dv_pending.valid = false;
+	hevc_fel_el_checkpoint(hevc, true);
 
 	if (!vdec_has_more_input(vdec)) {
 		hevc->pic_decoded_lcu_idx = READ_VREG(HEVC_PARSER_LCU_START) & 0xffffff;
@@ -2135,6 +2376,11 @@ static void hevc_init_stru(struct hevc_state_s *hevc, struct BuffInfo_s *buf_spe
 	hevc->use_cma_flag = 0;
 	hevc->decode_idx = 0;
 	hevc->fel_pair_started = false;
+	hevc->dv_handoff.valid = false;
+	hevc->dv_pending.valid = false;
+	hevc_fel_clear_el_window(hevc);
+	hevc->fel_el_completed.valid = false;
+	hevc->no_switch_dvlayer_count = 0;
 	hevc->slice_idx = 0;
 	hevc->new_pic = 0;
 	hevc->new_tile = 0;
@@ -2262,14 +2508,13 @@ static void convUnc8x4blk(uint16_t *blk8x4Luma, uint16_t *blk8x4Cb, uint16_t *bl
 	const uint16_t mask = 0x3ff; // 10-bit mask
 
 	if (direction == 0) {
+		uint16_t val0, val1, val2, val3, val4, val5, val6, val7;
 
 		// Prefetch cmBodyBuf data for better cache usage on ARM
 		__builtin_prefetch(cmBodyBuf, 0);
 		__builtin_prefetch(cmBodyBuf + 8, 0);
 		__builtin_prefetch(cmBodyBuf + 16, 0);
 		__builtin_prefetch(cmBodyBuf + 24, 0);
-
-		uint16_t val0, val1, val2, val3, val4, val5, val6, val7;
 
 		val0 = cmBodyBuf[0];
 		val1 = cmBodyBuf[1];
@@ -2387,74 +2632,80 @@ static void convUnc8x4blk(uint16_t *blk8x4Luma, uint16_t *blk8x4Cb, uint16_t *bl
 		cmBodyBuf[6 + 8 * 0] = (cr_0_1 << 14) | (cb_0_1 << 4) | (cr_0_0 >> 6);
 		cmBodyBuf[7 + 8 * 0] = (0 << 8) | (cr_0_1 >> 2);
 
-		// Block 2
-		uint16_t luma_0_0 = blk8x4Luma[0 + 0 * 8];
-		uint16_t luma_1_0 = blk8x4Luma[1 + 0 * 8];
-		uint16_t luma_2_0 = blk8x4Luma[2 + 0 * 8];
-		uint16_t luma_0_1 = blk8x4Luma[0 + 1 * 8];
-		uint16_t luma_1_1 = blk8x4Luma[1 + 1 * 8];
-		uint16_t luma_2_1 = blk8x4Luma[2 + 1 * 8];
-		uint16_t luma_0_2 = blk8x4Luma[0 + 2 * 8];
-		uint16_t luma_1_2 = blk8x4Luma[1 + 2 * 8];
-		uint16_t luma_2_2 = blk8x4Luma[2 + 2 * 8];
-		uint16_t luma_0_3 = blk8x4Luma[0 + 3 * 8];
-		uint16_t luma_1_3 = blk8x4Luma[1 + 3 * 8];
-		uint16_t luma_2_3 = blk8x4Luma[2 + 3 * 8];
+		{
+			// Block 2
+			uint16_t luma_0_0 = blk8x4Luma[0 + 0 * 8];
+			uint16_t luma_1_0 = blk8x4Luma[1 + 0 * 8];
+			uint16_t luma_2_0 = blk8x4Luma[2 + 0 * 8];
+			uint16_t luma_0_1 = blk8x4Luma[0 + 1 * 8];
+			uint16_t luma_1_1 = blk8x4Luma[1 + 1 * 8];
+			uint16_t luma_2_1 = blk8x4Luma[2 + 1 * 8];
+			uint16_t luma_0_2 = blk8x4Luma[0 + 2 * 8];
+			uint16_t luma_1_2 = blk8x4Luma[1 + 2 * 8];
+			uint16_t luma_2_2 = blk8x4Luma[2 + 2 * 8];
+			uint16_t luma_0_3 = blk8x4Luma[0 + 3 * 8];
+			uint16_t luma_1_3 = blk8x4Luma[1 + 3 * 8];
+			uint16_t luma_2_3 = blk8x4Luma[2 + 3 * 8];
 
-		cmBodyBuf[0 + 8 * 1] = (luma_1_0 << 10) | luma_0_0;
-		cmBodyBuf[1 + 8 * 1] = (luma_0_1 << 14) | (luma_2_0 << 4) | (luma_1_0 >> 6);
-		cmBodyBuf[2 + 8 * 1] = (luma_1_1 << 8) | (luma_0_1 >> 2);
-		cmBodyBuf[3 + 8 * 1] = (luma_0_2 << 12) | (luma_2_1 << 2) | (luma_1_1 >> 8);
-		cmBodyBuf[4 + 8 * 1] = (luma_1_2 << 6) | (luma_0_2 >> 4);
-		cmBodyBuf[5 + 8 * 1] = (luma_0_3 << 10) | luma_2_2;
-		cmBodyBuf[6 + 8 * 1] = (luma_2_3 << 14) | (luma_1_3 << 4) | (luma_0_3 >> 6);
-		cmBodyBuf[7 + 8 * 1] = (0 << 8) | (luma_2_3 >> 2);
+			cmBodyBuf[0 + 8 * 1] = (luma_1_0 << 10) | luma_0_0;
+			cmBodyBuf[1 + 8 * 1] = (luma_0_1 << 14) | (luma_2_0 << 4) | (luma_1_0 >> 6);
+			cmBodyBuf[2 + 8 * 1] = (luma_1_1 << 8) | (luma_0_1 >> 2);
+			cmBodyBuf[3 + 8 * 1] = (luma_0_2 << 12) | (luma_2_1 << 2) | (luma_1_1 >> 8);
+			cmBodyBuf[4 + 8 * 1] = (luma_1_2 << 6) | (luma_0_2 >> 4);
+			cmBodyBuf[5 + 8 * 1] = (luma_0_3 << 10) | luma_2_2;
+			cmBodyBuf[6 + 8 * 1] = (luma_2_3 << 14) | (luma_1_3 << 4) | (luma_0_3 >> 6);
+			cmBodyBuf[7 + 8 * 1] = (0 << 8) | (luma_2_3 >> 2);
+		}
 
-		// Block 3
-		uint16_t luma_4_0 = blk8x4Luma[4 + 0 * 8];
-		uint16_t luma_5_0 = blk8x4Luma[5 + 0 * 8];
-		uint16_t luma_6_0 = blk8x4Luma[6 + 0 * 8];
-		uint16_t luma_4_1 = blk8x4Luma[4 + 1 * 8];
-		uint16_t luma_5_1 = blk8x4Luma[5 + 1 * 8];
-		uint16_t luma_6_1 = blk8x4Luma[6 + 1 * 8];
-		uint16_t luma_4_2 = blk8x4Luma[4 + 2 * 8];
-		uint16_t luma_5_2 = blk8x4Luma[5 + 2 * 8];
-		uint16_t luma_6_2 = blk8x4Luma[6 + 2 * 8];
-		uint16_t luma_4_3 = blk8x4Luma[4 + 3 * 8];
-		uint16_t luma_5_3 = blk8x4Luma[5 + 3 * 8];
-		uint16_t luma_6_3 = blk8x4Luma[6 + 3 * 8];
+		{
+			// Block 3
+			uint16_t luma_4_0 = blk8x4Luma[4 + 0 * 8];
+			uint16_t luma_5_0 = blk8x4Luma[5 + 0 * 8];
+			uint16_t luma_6_0 = blk8x4Luma[6 + 0 * 8];
+			uint16_t luma_4_1 = blk8x4Luma[4 + 1 * 8];
+			uint16_t luma_5_1 = blk8x4Luma[5 + 1 * 8];
+			uint16_t luma_6_1 = blk8x4Luma[6 + 1 * 8];
+			uint16_t luma_4_2 = blk8x4Luma[4 + 2 * 8];
+			uint16_t luma_5_2 = blk8x4Luma[5 + 2 * 8];
+			uint16_t luma_6_2 = blk8x4Luma[6 + 2 * 8];
+			uint16_t luma_4_3 = blk8x4Luma[4 + 3 * 8];
+			uint16_t luma_5_3 = blk8x4Luma[5 + 3 * 8];
+			uint16_t luma_6_3 = blk8x4Luma[6 + 3 * 8];
 
-		cmBodyBuf[0 + 8 * 2] = (luma_5_0 << 10) | luma_4_0;
-		cmBodyBuf[1 + 8 * 2] = (luma_4_1 << 14) | (luma_6_0 << 4) | (luma_5_0 >> 6);
-		cmBodyBuf[2 + 8 * 2] = (luma_5_1 << 8) | (luma_4_1 >> 2);
-		cmBodyBuf[3 + 8 * 2] = (luma_4_2 << 12) | (luma_6_1 << 2) | (luma_5_1 >> 8);
-		cmBodyBuf[4 + 8 * 2] = (luma_5_2 << 6) | (luma_4_2 >> 4);
-		cmBodyBuf[5 + 8 * 2] = (luma_4_3 << 10) | luma_6_2;
-		cmBodyBuf[6 + 8 * 2] = (luma_6_3 << 14) | (luma_5_3 << 4) | (luma_4_3 >> 6);
-		cmBodyBuf[7 + 8 * 2] = (0 << 8) | (luma_6_3 >> 2);
+			cmBodyBuf[0 + 8 * 2] = (luma_5_0 << 10) | luma_4_0;
+			cmBodyBuf[1 + 8 * 2] = (luma_4_1 << 14) | (luma_6_0 << 4) | (luma_5_0 >> 6);
+			cmBodyBuf[2 + 8 * 2] = (luma_5_1 << 8) | (luma_4_1 >> 2);
+			cmBodyBuf[3 + 8 * 2] = (luma_4_2 << 12) | (luma_6_1 << 2) | (luma_5_1 >> 8);
+			cmBodyBuf[4 + 8 * 2] = (luma_5_2 << 6) | (luma_4_2 >> 4);
+			cmBodyBuf[5 + 8 * 2] = (luma_4_3 << 10) | luma_6_2;
+			cmBodyBuf[6 + 8 * 2] = (luma_6_3 << 14) | (luma_5_3 << 4) | (luma_4_3 >> 6);
+			cmBodyBuf[7 + 8 * 2] = (0 << 8) | (luma_6_3 >> 2);
+		}
 
-		// Block 4
-		uint16_t cb_1_0 = blk8x4Cb[1 + 0 * 4];
-		uint16_t cr_1_0 = blk8x4Cr[1 + 0 * 4];
-		uint16_t cb_2_0 = blk8x4Cb[2 + 0 * 4];
-		uint16_t cr_2_0 = blk8x4Cr[2 + 0 * 4];
-		uint16_t cb_3_0 = blk8x4Cb[3 + 0 * 4];
-		uint16_t cr_3_0 = blk8x4Cr[3 + 0 * 4];
-		uint16_t cb_1_1 = blk8x4Cb[1 + 1 * 4];
-		uint16_t cr_1_1 = blk8x4Cr[1 + 1 * 4];
-		uint16_t cb_2_1 = blk8x4Cb[2 + 1 * 4];
-		uint16_t cr_2_1 = blk8x4Cr[2 + 1 * 4];
-		uint16_t cb_3_1 = blk8x4Cb[3 + 1 * 4];
-		uint16_t cr_3_1 = blk8x4Cr[3 + 1 * 4];
+		{
+			// Block 4
+			uint16_t cb_1_0 = blk8x4Cb[1 + 0 * 4];
+			uint16_t cr_1_0 = blk8x4Cr[1 + 0 * 4];
+			uint16_t cb_2_0 = blk8x4Cb[2 + 0 * 4];
+			uint16_t cr_2_0 = blk8x4Cr[2 + 0 * 4];
+			uint16_t cb_3_0 = blk8x4Cb[3 + 0 * 4];
+			uint16_t cr_3_0 = blk8x4Cr[3 + 0 * 4];
+			uint16_t cb_1_1 = blk8x4Cb[1 + 1 * 4];
+			uint16_t cr_1_1 = blk8x4Cr[1 + 1 * 4];
+			uint16_t cb_2_1 = blk8x4Cb[2 + 1 * 4];
+			uint16_t cr_2_1 = blk8x4Cr[2 + 1 * 4];
+			uint16_t cb_3_1 = blk8x4Cb[3 + 1 * 4];
+			uint16_t cr_3_1 = blk8x4Cr[3 + 1 * 4];
 
-		cmBodyBuf[0 + 8 * 3] = (cr_1_0 << 10) | cb_1_0;
-		cmBodyBuf[1 + 8 * 3] = (cr_2_0 << 14) | (cb_2_0 << 4) | (cr_1_0 >> 6);
-		cmBodyBuf[2 + 8 * 3] = (cb_3_0 << 8) | (cr_2_0 >> 2);
-		cmBodyBuf[3 + 8 * 3] = (cb_1_1 << 12) | (cr_3_0 << 2) | (cb_3_0 >> 8);
-		cmBodyBuf[4 + 8 * 3] = (cr_1_1 << 6) | (cb_1_1 >> 4);
-		cmBodyBuf[5 + 8 * 3] = (cr_2_1 << 10) | cb_2_1;
-		cmBodyBuf[6 + 8 * 3] = (cr_3_1 << 14) | (cb_3_1 << 4) | (cr_2_1 >> 6);
-		cmBodyBuf[7 + 8 * 3] = (0 << 8) | (cr_3_1 >> 2);
+			cmBodyBuf[0 + 8 * 3] = (cr_1_0 << 10) | cb_1_0;
+			cmBodyBuf[1 + 8 * 3] = (cr_2_0 << 14) | (cb_2_0 << 4) | (cr_1_0 >> 6);
+			cmBodyBuf[2 + 8 * 3] = (cb_3_0 << 8) | (cr_2_0 >> 2);
+			cmBodyBuf[3 + 8 * 3] = (cb_1_1 << 12) | (cr_3_0 << 2) | (cb_3_0 >> 8);
+			cmBodyBuf[4 + 8 * 3] = (cr_1_1 << 6) | (cb_1_1 >> 4);
+			cmBodyBuf[5 + 8 * 3] = (cr_2_1 << 10) | cb_2_1;
+			cmBodyBuf[6 + 8 * 3] = (cr_3_1 << 14) | (cb_3_1 << 4) | (cr_2_1 >> 6);
+			cmBodyBuf[7 + 8 * 3] = (0 << 8) | (cr_3_1 >> 2);
+		}
 	}
 }
 
@@ -5832,6 +6083,38 @@ static void flush_output(struct hevc_state_s *hevc, struct PIC_s *pic)
 	clear_referenced_flag(hevc);
 }
 
+static void hevc_fel_drain_el(struct hevc_state_s *bl, struct vdec_s *vdec)
+{
+	struct hevc_state_s *el;
+	struct PIC_s *pic = NULL;
+	unsigned long flags;
+
+	if (!vdec->slave || !hevc_native_fel_el(vdec->slave))
+		return;
+	el = vdec->slave->private;
+	if (!el)
+		return;
+
+	spin_lock_irqsave(&bl->queue_lock, flags);
+	if (!el->fel_el_completed.valid || el->decoding_pic) {
+		spin_unlock_irqrestore(&bl->queue_lock, flags);
+		return;
+	}
+	if (el->decoded_poc == el->fel_el_completed.poc)
+		pic = hevc_dv_current_picture(el, &el->fel_el_completed);
+	el->decoded_poc = INVALID_POC;
+	el->curr_POC = INVALID_POC;
+	el->m_pocRandomAccess = MAX_INT;
+	el->dv_pending.valid = false;
+	el->fel_el_completed.valid = false;
+	hevc_fel_clear_el_window(el);
+	bl->dv_handoff.valid = false;
+	spin_unlock_irqrestore(&bl->queue_lock, flags);
+
+	/* BL still owns the shared core here. Output can call the receiver. */
+	flush_output(el, pic);
+}
+
 /*
  * dv_meta_flag: 1, dolby meta only; 2, not include dolby meta
  */
@@ -6643,16 +6926,6 @@ static int hevc_slice_segment_header_prepare_new_pic(struct hevc_state_s *hevc, 
 	if (get_dbg_flag(hevc) & H265_DEBUG_BUFMGR_MORE)
 		dump_pic_list(hevc);
 
-	if (vdec->master) {
-		struct hevc_state_s *hevc_ba = (struct hevc_state_s *)vdec->master->private;
-
-		if (hevc_ba->cur_pic != NULL) {
-			hevc_ba->cur_pic->dv_enhance_exist = 1;
-			hevc_print(hevc, H265_DEBUG_DV, "To decode el (poc %d) => set bl (poc %d) dv_enhance_exist flag\n", hevc->curr_POC,
-				   hevc_ba->cur_pic->POC);
-		}
-	}
-
 	if (vdec->master == NULL && vdec->slave == NULL)
 		set_aux_data(hevc, hevc->cur_pic, 1, 0);
 
@@ -6674,10 +6947,6 @@ static int hevc_slice_segment_header_prepare_new_pic(struct hevc_state_s *hevc, 
 	if (!hevc->m_ins_flag)
 		hevc->over_decode = 0;
 
-	hevc->cur_pic->dv_enhance_exist = 0;
-
-	if (vdec->slave)
-		hevc_print(hevc, H265_DEBUG_DV, "Clear bl (poc %d) dv_enhance_exist flag\n", hevc->curr_POC);
 
 	if (vdec->master == NULL && vdec->slave == NULL)
 		set_aux_data(hevc, hevc->cur_pic, 0, 0);
@@ -6728,7 +6997,7 @@ static int hevc_slice_segment_header_prepare_current_pic(struct hevc_state_s *he
 		if (!hevc->m_ins_flag)
 			hevc->over_decode = 0;
 
-		hevc->cur_pic->dv_enhance_exist = 0;
+		hevc->decoding_pic = hevc->cur_pic;
 
 		if (vdec->master == NULL && vdec->slave == NULL)
 			set_aux_data(hevc, hevc->cur_pic, 0, 0);
@@ -7029,6 +7298,8 @@ static void hevc_init_pic_decode_state(struct hevc_state_s *hevc, struct PIC_s *
 	hevc_invalidate_pic_caches(hevc);
 	new_pic->recon_mark = 0;
 	new_pic->error_mark = 0;
+	new_pic->dv_enhance_exist = 0;
+	new_pic->fel_el_hole = false;
 	new_pic->dis_mark = 0;
 	new_pic->sei_present_flag = 0;
 	new_pic->num_reorder_pic = rpm_param->p.sps_num_reorder_pics_0;
@@ -7626,15 +7897,17 @@ static void process_atc_sei(struct hevc_state_s *hevc, const unsigned char *data
 
 void ateme_parse_sei(struct hevc_state_s *hevc, unsigned char *input, size_t input_len)
 {
+	unsigned char *ateme_id_pos;
+	size_t start_pos, end_offset, curr_pos;
 
 	if (!hevc || !input || input_len < 11)
 		return;
 
-	unsigned char *ateme_id_pos = memmem(input, input_len, ATEME_ID, ATEME_ID_LEN);
+	ateme_id_pos = memmem(input, input_len, ATEME_ID, ATEME_ID_LEN);
 	if (!ateme_id_pos)
 		return;
 
-	size_t start_pos = (ateme_id_pos - input) + ATEME_ID_LEN;
+	start_pos = (ateme_id_pos - input) + ATEME_ID_LEN;
 	if (start_pos >= input_len)
 		return;
 
@@ -7644,14 +7917,14 @@ void ateme_parse_sei(struct hevc_state_s *hevc, unsigned char *input, size_t inp
 
 	// Find SEI end marker 0x80, can only have trailing 0x00 after the end marker, no other
 	// values.
-	size_t end_offset = input_len - 1;
+	end_offset = input_len - 1;
 	while ((end_offset > 0) && (input[end_offset] == 0x00))
 		end_offset--;
 	if ((end_offset == 0) || (input[end_offset] != 0x80))
 		return;
 
 	// Forward scan for valid SEI patterns of interest.
-	size_t curr_pos = 0;
+	curr_pos = 0;
 	while (curr_pos < (end_offset - 1)) {
 
 		unsigned char sei_type = input[curr_pos];
@@ -8604,15 +8877,17 @@ static bool hevc_fel_preroll_suppress(struct hevc_state_s *hevc,
 	 * Decode those BL pictures for references, but do not present them with
 	 * FEL reshaping metadata until an actual enhancement picture is attached.
 	 * The player opts in only for known FEL; MEL and ordinary HEVC keep their
-	 * existing output path.  Once paired output starts, normal draining stays
-	 * unchanged, including a final BL picture without EL at EOS.
+	 * existing output path. After pairing starts, keep suppressing the BL
+	 * pictures whose EL was skipped during random access.
 	 */
 	if (!hevc->fel_require_pair || !vdec->slave ||
 	    !vdec_stream_based(vdec) || hevc->enable_fence ||
-	    hevc->bypass_dvenl || hevc->fel_pair_started)
+	    hevc->bypass_dvenl)
 		return false;
 
-	if (pic->dv_enhance_exist) {
+	if (hevc->fel_pair_started && !pic->fel_el_hole)
+		return false;
+	if (pic->dv_enhance_exist && !pic->fel_el_hole) {
 		hevc->fel_pair_started = true;
 		return false;
 	}
@@ -8621,8 +8896,8 @@ static bool hevc_fel_preroll_suppress(struct hevc_state_s *hevc,
 	pic->show_frame = false;
 	hevc_invalidate_pic_state_cache(hevc);
 	hevc_print(hevc, H265_DEBUG_DV,
-		   "FEL preroll: decoded BL POC %d before paired output\n",
-		   pic->POC);
+		   "FEL preroll: suppress BL POC %d (skipped RASL=%d)\n",
+		   pic->POC, pic->fel_el_hole);
 	return true;
 }
 
@@ -10233,6 +10508,7 @@ static irqreturn_t vh265_isr_thread_fn(int irq, void *data)
 			hevc->start_parser_type = 0;
 			hevc->switch_dvlayer_flag = 0;
 
+			hevc_dv_el_complete(hevc, vdec);
 			hevc->decoded_poc = hevc->curr_POC;
 			hevc->decoding_pic = NULL;
 			hevc->dec_result = DEC_RESULT_DONE;
@@ -10337,6 +10613,8 @@ static irqreturn_t vh265_isr_thread_fn(int irq, void *data)
 			if (vdec->slave && dec_status == HEVC_FIND_NEXT_DVEL_NAL) {
 				/*cur is base, found enhance*/
 				struct hevc_state_s *hevc_el = (struct hevc_state_s *)vdec->slave->private;
+
+				hevc_dv_bl_handoff(hevc);
 				hevc->switch_dvlayer_flag = 1;
 				hevc->no_switch_dvlayer_count = 0;
 				hevc_el->start_parser_type = next_parser_type;
@@ -10349,15 +10627,25 @@ static irqreturn_t vh265_isr_thread_fn(int irq, void *data)
 				hevc_ba->start_parser_type = next_parser_type;
 				hevc_print(hevc, H265_DEBUG_DV, "switch (poc %d) to bl\n", hevc->cur_pic ? hevc->cur_pic->POC : INVALID_POC);
 			} else {
+				bool protect_el = dec_status == HEVC_FIND_NEXT_PIC_NAL &&
+					hevc_fel_bl_no_switch(hevc, vdec,
+						READ_VREG(HEVC_PARSER_LCU_START) & 0xffffff);
+
 				hevc->switch_dvlayer_flag = 0;
 				hevc->start_parser_type = next_parser_type;
 				hevc->no_switch_dvlayer_count++;
 				hevc_print(hevc, H265_DEBUG_DV, "%s: no_switch_dvlayer_count = %d\n", vdec->master ? "el" : "bl",
 					   hevc->no_switch_dvlayer_count);
 
-				if (vdec->slave && dolby_el_flush_th != 0 && hevc->no_switch_dvlayer_count > dolby_el_flush_th) {
+				if (vdec->slave && !protect_el && dolby_el_flush_th != 0 &&
+				    hevc->no_switch_dvlayer_count > dolby_el_flush_th) {
 					struct hevc_state_s *hevc_el = (struct hevc_state_s *)vdec->slave->private;
 					struct PIC_s *el_pic;
+					unsigned long flags;
+
+					spin_lock_irqsave(&hevc->queue_lock, flags);
+					hevc_el->fel_el_completed.valid = false;
+					spin_unlock_irqrestore(&hevc->queue_lock, flags);
 					check_pic_decoded_error(hevc_el, hevc_el->pic_decoded_lcu_idx);
 					el_pic = get_pic_by_POC(hevc_el, hevc_el->curr_POC);
 					hevc_el->curr_POC = INVALID_POC;
@@ -10371,6 +10659,7 @@ static irqreturn_t vh265_isr_thread_fn(int irq, void *data)
 				}
 			}
 
+			hevc_dv_el_complete(hevc, vdec);
 			hevc->decoded_poc = hevc->curr_POC;
 			hevc->decoding_pic = NULL;
 			hevc->dec_result = DEC_RESULT_DONE;
@@ -10414,13 +10703,15 @@ static irqreturn_t vh265_isr_thread_fn(int irq, void *data)
 				slice_parse_begin--;
 		}
 
+		if (naltype == NAL_UNIT_EOB)
+			hevc_fel_el_sequence_end(hevc, vdec, false);
 		if (naltype == NAL_UNIT_EOS) {
 			struct PIC_s *pic;
 			bool eos_in_head = false;
 
 			hevc_print(hevc, 0, "get NAL_UNIT_EOS, flush output\n");
 
-			if ((vdec_dual(vdec)) && aux_data_is_avaible(hevc)) {
+			if (vdec_dual(vdec) && aux_data_is_avaible(hevc)) {
 				if (hevc->decoding_pic)
 					dolby_get_meta(hevc);
 			}
@@ -10432,6 +10723,9 @@ static irqreturn_t vh265_isr_thread_fn(int irq, void *data)
 					hevc_print(hevc, 0, "!!!Over decode %d\n", __LINE__);
 			}
 
+			hevc_fel_bl_no_switch(hevc, vdec,
+					    READ_VREG(HEVC_PARSER_LCU_START) & 0xffffff);
+			hevc_fel_drain_el(hevc, vdec);
 			check_pic_decoded_error(hevc, hevc->pic_decoded_lcu_idx);
 			pic = get_pic_by_POC(hevc, hevc->curr_POC);
 			hevc->curr_POC = INVALID_POC;
@@ -10439,6 +10733,7 @@ static irqreturn_t vh265_isr_thread_fn(int irq, void *data)
 			/* add to fix RAP_B_Bossen_1 */
 			hevc->m_pocRandomAccess = MAX_INT;
 			flush_output(hevc, pic);
+			hevc_fel_el_sequence_end(hevc, vdec, true);
 			clear_poc_flag(hevc);
 
 			if (input_frame_based(vdec)) {
@@ -10838,6 +11133,8 @@ static irqreturn_t vh265_isr_thread_fn(int irq, void *data)
 		}
 
 		ret = hevc_slice_segment_header_process(hevc, &hevc->param, decode_pic_begin);
+		hevc_dv_el_slice_result(hevc, vdec, ret,
+				       hevc->param.p.first_slice_segment_in_pic_flag);
 		if (ret < 0) {
 			if (hevc->m_ins_flag) {
 				hevc->wait_buf = 0;
@@ -10872,6 +11169,7 @@ static irqreturn_t vh265_isr_thread_fn(int irq, void *data)
 				start_process_time(hevc);
 		} else if (hevc->m_ins_flag) {
 			hevc_print(hevc, PRINT_FLAG_VDEC_STATUS, "%s, bufmgr ret %d skip, DEC_RESULT_DONE\n", __func__, ret);
+			hevc->start_parser_type = 0;
 			hevc->decoded_poc = INVALID_POC;
 			hevc->decoding_pic = NULL;
 			hevc->dec_result = DEC_RESULT_DONE;
@@ -11700,7 +11998,7 @@ static int check_dirty_data(struct vdec_s *vdec)
 	u32 wp, rp, level;
 	u32 rp_set;
 
-	rp = STBUF_READ(&vdec->vbuf, get_rp);
+	rp = vdec_stream_get_rp(vdec);
 	wp = hevc->pre_parser_wr_ptr;
 
 	if (wp > rp)
@@ -11738,13 +12036,17 @@ static int check_data_size(struct vdec_s *vdec)
 	struct hevc_state_s *hw = (struct hevc_state_s *)(vdec->private);
 	u32 wp, rp, level;
 
-	rp = STBUF_READ(&vdec->vbuf, get_rp);
-	wp = STBUF_READ(&vdec->vbuf, get_wp);
+	if (vdec->vbuf.no_parser) {
+		level = vdec_stream_get_level(vdec);
+	} else {
+		rp = vdec_stream_get_rp(vdec);
+		wp = vdec_stream_get_wp(vdec);
 
-	if (wp > rp)
-		level = wp - rp;
-	else
-		level = wp + vdec->input.size - rp;
+		if (wp > rp)
+			level = wp - rp;
+		else
+			level = wp + vdec->input.size - rp;
+	}
 
 	if (level > (vdec->input.size / 2))
 		hw->dec_again_cnt++;
@@ -11793,6 +12095,9 @@ static int vh265_stop(struct hevc_state_s *hevc)
 		cancel_work_sync(&hevc->timeout_work);
 		cancel_work_sync(&hevc->work);
 	}
+	hevc->dv_pending.valid = false;
+	hevc_fel_clear_el_window(hevc);
+	hevc->fel_el_completed.valid = false;
 	vh265_l1_stop_and_drain(hevc, true);
 
 	if (hevc->stat & STAT_VF_HOOK) {
@@ -11875,9 +12180,7 @@ static void timeout_process(struct hevc_state_s *hevc)
 
 	hevc_print(hevc, 0, "%s decoder timeout\n", __func__);
 	check_pic_decoded_error(hevc, hevc->pic_decoded_lcu_idx);
-
-	/*The current decoded frame is marked error when the decode timeout*/
-	if (hevc->cur_pic != NULL)
+	if (hevc->cur_pic)
 		hevc->cur_pic->error_mark = 1;
 	hevc_invalidate_pic_state_cache(hevc);
 
@@ -12120,6 +12423,21 @@ static void vh265_notify_work(struct work_struct *work)
 	return;
 }
 
+static void hevc_commit_consumed_input(struct hevc_state_s *hevc, struct vdec_s *vdec)
+{
+	struct vdec_s *peer = vdec->slave ? vdec->slave : vdec->master;
+	struct hevc_state_s *peer_hevc = peer ? peer->private : NULL;
+
+	hevc->shift_byte_count_lo = READ_VREG(HEVC_SHIFT_BYTE_COUNT);
+	if (peer_hevc)
+		peer_hevc->shift_byte_count_lo = hevc->shift_byte_count_lo;
+
+	mutex_lock(&hevc->chunks_mutex);
+	vdec_vframe_dirty(vdec, hevc->chunk);
+	hevc->chunk = NULL;
+	mutex_unlock(&hevc->chunks_mutex);
+}
+
 static void vh265_work_implement(struct hevc_state_s *hevc, struct vdec_s *vdec, int from)
 {
 
@@ -12253,6 +12571,7 @@ static void vh265_work_implement(struct hevc_state_s *hevc, struct vdec_s *vdec,
 		return;
 	} else if (hevc->dec_result == DEC_RESULT_DONE) {
 		int i;
+		hevc->dv_pending.valid = false;
 		hevc->dec_again_cnt = 0;
 		decode_frame_count[hevc->index]++;
 
@@ -12346,25 +12665,7 @@ static void vh265_work_implement(struct hevc_state_s *hevc, struct vdec_s *vdec,
 				vdec_set_flag(vdec->slave, VDEC_FLAG_OTHER_INPUT_CONTEXT);
 		}
 
-		hevc->shift_byte_count_lo = READ_VREG(HEVC_SHIFT_BYTE_COUNT);
-
-		if (vdec->slave) {
-			/* cur is base, found enhance */
-			struct hevc_state_s *hevc_el = (struct hevc_state_s *)vdec->slave->private;
-			if (hevc_el)
-				hevc_el->shift_byte_count_lo = hevc->shift_byte_count_lo;
-		} else if (vdec->master) {
-			/* cur is enhance, found base */
-			struct hevc_state_s *hevc_ba = (struct hevc_state_s *)vdec->master->private;
-			if (hevc_ba)
-				hevc_ba->shift_byte_count_lo = hevc->shift_byte_count_lo;
-		}
-
-		mutex_lock(&hevc->chunks_mutex);
-		vdec_vframe_dirty(hw_to_vdec(hevc), hevc->chunk);
-		hevc->chunk = NULL;
-		mutex_unlock(&hevc->chunks_mutex);
-
+		hevc_commit_consumed_input(hevc, vdec);
 	} else if (hevc->dec_result == DEC_RESULT_AGAIN) {
 		/* stream base: stream buf empty or timeout frame base: vdec_prepare_input fail */
 
@@ -12383,44 +12684,33 @@ static void vh265_work_implement(struct hevc_state_s *hevc, struct vdec_s *vdec,
 				hevc->dec_result = DEC_RESULT_DONE;
 				vdec_schedule_work(&hevc->work);
 				return;
-			} else if ((((error_handle_policy & 0x200) == 0) && (hevc->pic_list_init_flag == 0))) {
+			} else if (!(error_handle_policy & 0x200) &&
+				   hevc->pic_list_init_flag == 0 &&
+				   !(vdec->vbuf.no_parser && (vdec->master || vdec->slave))) {
 				check_dirty_data(vdec);
 			}
 		}
 	} else if (hevc->dec_result == DEC_RESULT_EOS) {
 		struct PIC_s *pic;
+		hevc->dv_pending.valid = false;
 		hevc->eos = 1;
 
-		if ((vdec_dual(vdec)) && aux_data_is_avaible(hevc))
+		if (vdec_dual(vdec) && aux_data_is_avaible(hevc))
 			if (hevc->decoding_pic)
 				dolby_get_meta(hevc);
 
+		hevc_fel_bl_no_switch(hevc, vdec, hevc->pic_decoded_lcu_idx);
+		hevc_fel_drain_el(hevc, vdec);
 		check_pic_decoded_error(hevc, hevc->pic_decoded_lcu_idx);
 		pic = get_pic_by_POC(hevc, hevc->curr_POC);
 		hevc_print(hevc, PRINT_FLAG_VDEC_STATUS, "%s: end of stream, last dec poc %d => 0x%pf\n", __func__, hevc->curr_POC, pic);
 		flush_output(hevc, pic);
+		hevc_fel_el_sequence_end(hevc, vdec, true);
 
 		/* dummy vf with eos flag to backend */
 		notify_v4l_eos(hw_to_vdec(hevc));
 
-		hevc->shift_byte_count_lo = READ_VREG(HEVC_SHIFT_BYTE_COUNT);
-
-		if (vdec->slave) {
-			/*cur is base, found enhance*/
-			struct hevc_state_s *hevc_el = (struct hevc_state_s *)vdec->slave->private;
-			if (hevc_el)
-				hevc_el->shift_byte_count_lo = hevc->shift_byte_count_lo;
-		} else if (vdec->master) {
-			/*cur is enhance, found base*/
-			struct hevc_state_s *hevc_ba = (struct hevc_state_s *)vdec->master->private;
-			if (hevc_ba)
-				hevc_ba->shift_byte_count_lo = hevc->shift_byte_count_lo;
-		}
-
-		mutex_lock(&hevc->chunks_mutex);
-		vdec_vframe_dirty(hw_to_vdec(hevc), hevc->chunk);
-		hevc->chunk = NULL;
-		mutex_unlock(&hevc->chunks_mutex);
+		hevc_commit_consumed_input(hevc, vdec);
 	} else if (hevc->dec_result == DEC_RESULT_FORCE_EXIT) {
 		hevc_print(hevc, PRINT_FLAG_VDEC_STATUS, "%s: force exit\n", __func__);
 
@@ -12579,17 +12869,11 @@ static unsigned long run_ready(struct vdec_s *vdec, unsigned long mask)
 	if (vdec_stream_based(vdec) &&
 	    ((vdec_dual(vdec) && !vdec->input.eos) ||
 	     (!vdec_dual(vdec) && hevc->init_flag == 0 && pre_decode_buf_level != 0))) {
-		u32 rp, wp, level;
+		u32 level;
 		u32 prepare_level = vdec_dual(vdec) ?
 			max_t(int, start_decode_buf_level, 8 * SZ_1M) : pre_decode_buf_level;
 
-		rp = STBUF_READ(&vdec->vbuf, get_rp);
-		wp = STBUF_READ(&vdec->vbuf, get_wp);
-
-		if (wp < rp)
-			level = vdec->input.size + wp - rp;
-		else
-			level = wp - rp;
+		level = vdec_stream_get_level(vdec);
 
 		if (level < prepare_level) {
 			const int lookahead = 16;
@@ -12605,11 +12889,16 @@ static unsigned long run_ready(struct vdec_s *vdec, unsigned long mask)
 	}
 
 #ifdef AGAIN_HAS_THRESHOLD
-	if (hevc->next_again_flag && (!vdec_frame_based(vdec))) {
-		u32 parser_wr_ptr = STBUF_READ(&vdec->vbuf, get_wp);
-		if (parser_wr_ptr >= hevc->pre_parser_wr_ptr && (parser_wr_ptr - hevc->pre_parser_wr_ptr) < again_threshold) {
-			int r = vdec_sync_input(vdec);
-			hevc_print(hevc, PRINT_FLAG_VDEC_DETAIL, "%s buf lelvel:%x\n", __func__, r);
+	if (hevc->next_again_flag && vdec_stream_based(vdec) &&
+	    (!vdec->input.eos || !vdec->vbuf.no_parser)) {
+		u32 parser_wr_ptr = vdec_stream_get_wp(vdec);
+		u32 previous = hevc->pre_parser_wr_ptr;
+
+		if (parser_wr_ptr >= previous) {
+			if (parser_wr_ptr - previous < again_threshold)
+				return 0;
+		} else if (vdec->vbuf.no_parser &&
+			   vdec->input.size + parser_wr_ptr - previous < again_threshold) {
 			return 0;
 		}
 	}
@@ -12696,6 +12985,7 @@ static void run(struct vdec_s *vdec, unsigned long mask, void (*callback)(struct
 	run_count[hevc->index]++;
 	hevc->vdec_cb_arg = arg;
 	hevc->vdec_cb = callback;
+	hevc->dv_pending.valid = false;
 	hevc->aux_data_dirty = 1;
 
 	ATRACE_COUNTER(hevc->trace.decode_time_name, DECODER_RUN_START);
@@ -12703,7 +12993,7 @@ static void run(struct vdec_s *vdec, unsigned long mask, void (*callback)(struct
 
 #ifdef AGAIN_HAS_THRESHOLD
 	if (vdec_stream_based(vdec)) {
-		hevc->pre_parser_wr_ptr = STBUF_READ(&vdec->vbuf, get_wp);
+		hevc->pre_parser_wr_ptr = vdec_stream_get_wp(vdec);
 		hevc->next_again_flag = 0;
 	}
 #endif
@@ -12731,8 +13021,8 @@ static void run(struct vdec_s *vdec, unsigned long mask, void (*callback)(struct
 	hevc->start_shift_bytes = READ_VREG(HEVC_SHIFT_BYTE_COUNT);
 
 	hevc_print(hevc, PRINT_FLAG_VDEC_STATUS, "%s: size 0x%x sum 0x%x (%x %x %x %x %x) byte count %x\n", __func__, r, check_sum,
-		   READ_VREG(HEVC_STREAM_LEVEL), READ_VREG(HEVC_STREAM_WR_PTR), READ_VREG(HEVC_STREAM_RD_PTR), STBUF_READ(&vdec->vbuf, get_rp),
-		   STBUF_READ(&vdec->vbuf, get_wp), hevc->start_shift_bytes);
+		   READ_VREG(HEVC_STREAM_LEVEL), READ_VREG(HEVC_STREAM_WR_PTR), READ_VREG(HEVC_STREAM_RD_PTR), vdec_stream_get_rp(vdec),
+		   vdec_stream_get_wp(vdec), hevc->start_shift_bytes);
 
 	if ((get_dbg_flag(hevc) & PRINT_FRAMEBASE_DATA) && input_frame_based(vdec) && !vdec_secure(vdec)) {
 		int jj;
@@ -13165,8 +13455,8 @@ static void vh265_dump_state(struct vdec_s *vdec)
 	hevc_print(hevc, 0, "HEVC_STREAM_LEVEL=0x%x\n", READ_VREG(HEVC_STREAM_LEVEL));
 	hevc_print(hevc, 0, "HEVC_STREAM_WR_PTR=0x%x\n", READ_VREG(HEVC_STREAM_WR_PTR));
 	hevc_print(hevc, 0, "HEVC_STREAM_RD_PTR=0x%x\n", READ_VREG(HEVC_STREAM_RD_PTR));
-	hevc_print(hevc, 0, "PARSER_VIDEO_RP=0x%x\n", STBUF_READ(&vdec->vbuf, get_rp));
-	hevc_print(hevc, 0, "PARSER_VIDEO_WP=0x%x\n", STBUF_READ(&vdec->vbuf, get_wp));
+	hevc_print(hevc, 0, "PARSER_VIDEO_RP=0x%x\n", vdec_stream_get_rp(vdec));
+	hevc_print(hevc, 0, "PARSER_VIDEO_WP=0x%x\n", vdec_stream_get_wp(vdec));
 
 	if (input_frame_based(vdec) && (get_dbg_flag(hevc) & PRINT_FRAMEBASE_DATA)) {
 		int jj;
@@ -13667,8 +13957,7 @@ static int __init amvdec_h265_driver_init_module(void)
 	step = 0;
 	buf_alloc_size = 0;
 
-	vh265_l1_wq = alloc_ordered_workqueue("vh265_hdr10_l1",
-					      WQ_HIGHPRI | WQ_UNBOUND, 1);
+	vh265_l1_wq = alloc_ordered_workqueue("vh265_hdr10_l1", WQ_HIGHPRI | WQ_UNBOUND);
 	if (!vh265_l1_wq)
 		pr_warn("amvdec_h265: failed to allocate vh265_l1_wq\n");
 

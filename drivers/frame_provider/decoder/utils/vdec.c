@@ -838,11 +838,6 @@ static void vdec_update_buff_status(void)
 		} else if (input_stream_based(input)) {
 			core->stream_buff_flag |= vdec->core_mask;
 		}
-		/* slave el pre_decode_level wp update */
-		if ((is_support_no_parser()) && (vdec->slave)) {
-			STBUF_WRITE(&vdec->slave->vbuf, set_wp,
-				STBUF_READ(&vdec->vbuf, get_wp));
-		}
 	}
 	vdec_inputbuff_unlock(core, flags);
 }
@@ -1292,97 +1287,123 @@ static struct vdec_s *vdec_get_associate(struct vdec_s *vdec)
 	return NULL;
 }
 
+static struct stream_buf_s *vdec_stream_owner_buf(struct vdec_s *vdec)
+{
+	if (vdec_stream_based(vdec) && vdec->vbuf.no_parser && vdec->master)
+		return &vdec->master->vbuf;
+	return &vdec->vbuf;
+}
+
+u32 vdec_stream_get_wp(struct vdec_s *vdec)
+{
+	struct stream_buf_s *buf = vdec_stream_owner_buf(vdec);
+
+	return STBUF_READ(buf, get_wp);
+}
+EXPORT_SYMBOL(vdec_stream_get_wp);
+
+u32 vdec_stream_get_rp(struct vdec_s *vdec)
+{
+	struct stream_buf_s *buf = vdec_stream_owner_buf(vdec);
+
+	return STBUF_READ(buf, get_rp);
+}
+EXPORT_SYMBOL(vdec_stream_get_rp);
+
+u32 vdec_stream_get_level(struct vdec_s *vdec)
+{
+	struct stream_buf_s *buf = vdec_stream_owner_buf(vdec);
+	u32 rp = STBUF_READ(buf, get_rp);
+	u32 wp = STBUF_READ(buf, get_wp);
+
+	if (wp == rp)
+		return (buf->no_parser && atomic_read(&buf->payload)) ?
+			vdec->input.size : 0;
+	return wp > rp ? wp - rp : vdec->input.size + wp - rp;
+}
+EXPORT_SYMBOL(vdec_stream_get_level);
+
+/* Only the active input engine updates the reclaim cursor. */
+static void vdec_stream_publish_rp(struct vdec_s *vdec, u32 rp)
+{
+	struct stream_buf_s *buf = vdec_stream_owner_buf(vdec);
+
+	if (vdec->vbuf.no_parser && (vdec->master || vdec->slave)) {
+		u32 start = vdec->input.start;
+		u32 size = vdec->input.size;
+		u32 old = STBUF_READ(buf, get_rp);
+		u32 wp = STBUF_READ(buf, get_wp);
+		u32 advance, committed;
+
+		if (!size || rp - start >= size || old - start >= size ||
+		    wp - start >= size)
+			return;
+		advance = rp >= old ? rp - old : size + rp - old;
+		if (wp == old)
+			committed = atomic_read(&buf->payload) ? size : 0;
+		else
+			committed = wp > old ? wp - old : size + wp - old;
+		if (advance > committed)
+			return;
+	}
+
+	STBUF_WRITE(buf, set_rp, rp);
+}
+
 static void vdec_sync_input_read(struct vdec_s *vdec)
 {
+	struct vdec_s *peer;
+	u32 rp;
+
 	if (!vdec_stream_based(vdec))
 		return;
 
-	if (vdec_dual(vdec))
-	{
-		u32 me, other;
+	peer = vdec_dual(vdec) ? vdec_get_associate(vdec) : NULL;
+	if (vdec->input.target == VDEC_INPUT_TARGET_VLD) {
+		rp = READ_VREG(VLD_MEM_VIFIFO_RP);
+		if (peer) {
+			u32 wrap = READ_VREG(VLD_MEM_VIFIFO_WRAP_COUNT);
 
-		if (vdec->input.target == VDEC_INPUT_TARGET_VLD)
-		{
-			me = READ_VREG(VLD_MEM_VIFIFO_WRAP_COUNT);
-			other = vdec_get_associate(vdec)->input.stream_cookie;
-
-			if (me > other)
-				return;
-			else if (me == other)
-			{
-				me = READ_VREG(VLD_MEM_VIFIFO_RP);
-				other = vdec_get_associate(vdec)->input.swap_rp;
-				if (me > other)
-				{
-					STBUF_WRITE(&vdec->vbuf, set_rp, vdec_get_associate(vdec)->input.swap_rp);
+			if (wrap > peer->input.stream_cookie) {
+				if (!vdec->vbuf.no_parser)
 					return;
-				}
+				rp = peer->input.swap_rp;
+			} else if (wrap == peer->input.stream_cookie &&
+				   rp > peer->input.swap_rp) {
+				rp = peer->input.swap_rp;
 			}
-
-			STBUF_WRITE(&vdec->vbuf, set_rp, READ_VREG(VLD_MEM_VIFIFO_RP));
 		}
-		else if (vdec->input.target == VDEC_INPUT_TARGET_HEVC)
-		{
-			u64 me64, other64;
+	} else if (vdec->input.target == VDEC_INPUT_TARGET_HEVC) {
+		rp = READ_VREG(HEVC_STREAM_RD_PTR);
+		if (peer) {
+			u64 count = READ_VREG(HEVC_SHIFT_BYTE_COUNT);
+			u64 previous = vdec->input.streaming_rp;
 
-			me64 = READ_VREG(HEVC_SHIFT_BYTE_COUNT);
-			me64 |= vdec->input.streaming_rp & (0xffffffffULL << 32);
-			if (((me64 & 0x80000000) == 0) && (vdec->input.streaming_rp & 0x80000000))
-				me64 += 1ULL << 32;
-
-			other64 = vdec_get_associate(vdec)->input.streaming_rp;
-
-			if (me64 > other64)
-			{
-				STBUF_WRITE(&vdec->vbuf, set_rp, vdec_get_associate(vdec)->input.swap_rp);
-				return;
-			}
-
-			STBUF_WRITE(&vdec->vbuf, set_rp, READ_VREG(HEVC_STREAM_RD_PTR));
+			if (!(count & BIT_ULL(31)) && (previous & BIT_ULL(31)))
+				count += BIT_ULL(32);
+			count += previous & (0xffffffffULL << 32);
+			if (count > peer->input.streaming_rp)
+				rp = peer->input.swap_rp;
 		}
+	} else {
+		return;
 	}
-	else if (vdec->input.target == VDEC_INPUT_TARGET_VLD)
-	{
-		STBUF_WRITE(&vdec->vbuf, set_rp, READ_VREG(VLD_MEM_VIFIFO_RP));
-	}
-	else if (vdec->input.target == VDEC_INPUT_TARGET_HEVC)
-	{
-		STBUF_WRITE(&vdec->vbuf, set_rp, READ_VREG(HEVC_STREAM_RD_PTR));
-	}
+
+	vdec_stream_publish_rp(vdec, rp);
 }
 
 static void vdec_sync_input_write(struct vdec_s *vdec)
 {
+	u32 wp;
+
 	if (!vdec_stream_based(vdec))
 		return;
 
-	if (vdec->input.target == VDEC_INPUT_TARGET_VLD) {
-		if (is_support_no_parser()) {
-			if (!vdec->master) {
-				WRITE_VREG(VLD_MEM_VIFIFO_WP,
-					STBUF_READ(&vdec->vbuf, get_wp));
-			} else {
-				STBUF_WRITE(&vdec->vbuf, set_wp,
-					STBUF_READ(&vdec->master->vbuf, get_wp));
-			}
-		} else {
-			WRITE_VREG(VLD_MEM_VIFIFO_WP,
-				STBUF_READ(&vdec->vbuf, get_wp));
-		}
-	} else if (vdec->input.target == VDEC_INPUT_TARGET_HEVC) {
-		if (is_support_no_parser()) {
-			if (!vdec->master) {
-				WRITE_VREG(HEVC_STREAM_WR_PTR,
-					STBUF_READ(&vdec->vbuf, get_wp));
-			} else {
-				STBUF_WRITE(&vdec->vbuf, set_wp,
-					STBUF_READ(&vdec->master->vbuf, get_wp));
-			}
-		} else {
-			WRITE_VREG(HEVC_STREAM_WR_PTR,
-				STBUF_READ(&vdec->vbuf, get_wp));
-		}
-	}
+	wp = vdec_stream_get_wp(vdec);
+	if (vdec->input.target == VDEC_INPUT_TARGET_VLD)
+		WRITE_VREG(VLD_MEM_VIFIFO_WP, wp);
+	else if (vdec->input.target == VDEC_INPUT_TARGET_HEVC)
+		WRITE_VREG(HEVC_STREAM_WR_PTR, wp);
 }
 
 void vdec_stream_skip_data(struct vdec_s *vdec, int skip_size)
@@ -1391,10 +1412,15 @@ void vdec_stream_skip_data(struct vdec_s *vdec, int skip_size)
 	struct vdec_input_s *input = &vdec->input;
 	u32 rp = 0, wp = 0, level;
 
-	rp = STBUF_READ(&vdec->vbuf, get_rp);
-	wp = STBUF_READ(&vdec->vbuf, get_wp);
+	/* This helper rewrites a private VLD context. */
+	if (!vdec_stream_based(vdec) || input->target != VDEC_INPUT_TARGET_VLD ||
+	    (vdec->vbuf.no_parser && (vdec->master || vdec->slave)) || skip_size <= 0)
+		return;
 
-	if (wp > rp)
+	rp = vdec_stream_get_rp(vdec);
+	wp = vdec_stream_get_wp(vdec);
+
+	if (wp >= rp)
 		level = wp - rp;
 	else
 		level = wp + vdec->input.size - rp ;
@@ -1636,10 +1662,10 @@ int vdec_prepare_input(struct vdec_s *vdec, struct vframe_chunk_s **p)
 		{
 
 			if (vdec->vbuf.ext_buf_addr)
-				first_set_rp = STBUF_READ(&vdec->vbuf, get_rp);
+				first_set_rp = vdec_stream_get_rp(vdec);
 			else {
 				if (vdec->discard_start_data_flag)
-					first_set_rp = STBUF_READ(&vdec->vbuf, get_rp);
+					first_set_rp = vdec_stream_get_rp(vdec);
 				else
 					first_set_rp = input->start;
 			}
@@ -1656,7 +1682,7 @@ int vdec_prepare_input(struct vdec_s *vdec, struct vframe_chunk_s **p)
 				/* set to manual mode */
 				WRITE_VREG(VLD_MEM_VIFIFO_BUF_CNTL, 2);
 				WRITE_VREG(VLD_MEM_VIFIFO_RP, first_set_rp);
-				WRITE_VREG(VLD_MEM_VIFIFO_WP, STBUF_READ(&vdec->vbuf, get_wp));
+				vdec_sync_input_write(vdec);
 				rp = READ_VREG(VLD_MEM_VIFIFO_RP);
 
 				/* enable */
@@ -1671,7 +1697,7 @@ int vdec_prepare_input(struct vdec_s *vdec, struct vframe_chunk_s **p)
 				WRITE_VREG(HEVC_STREAM_START_ADDR, input->start);
 				WRITE_VREG(HEVC_STREAM_END_ADDR, input->start + input->size);
 				WRITE_VREG(HEVC_STREAM_RD_PTR, first_set_rp);
-				WRITE_VREG(HEVC_STREAM_WR_PTR, STBUF_READ(&vdec->vbuf, get_wp));
+				vdec_sync_input_write(vdec);
 				rp = READ_VREG(HEVC_STREAM_RD_PTR);
 				wp = READ_VREG(HEVC_STREAM_WR_PTR);
 				fifo_len = (READ_VREG(HEVC_STREAM_FIFO_CTL) >> 16) & 0x7f;
@@ -1753,10 +1779,10 @@ bool vdec_has_more_input(struct vdec_s *vdec)
 	else {
 		if (input->target == VDEC_INPUT_TARGET_VLD)
 			return READ_VREG(VLD_MEM_VIFIFO_WP) !=
-				STBUF_READ(&vdec->vbuf, get_wp);
+				vdec_stream_get_wp(vdec);
 		else {
 			return (READ_VREG(HEVC_STREAM_WR_PTR) & ~0x3) !=
-				(STBUF_READ(&vdec->vbuf, get_wp) & ~0x3);
+				(vdec_stream_get_wp(vdec) & ~0x3);
 		}
 	}
 }
@@ -3386,23 +3412,26 @@ thread_isr_done:
 }
 
 int vdec_check_rec_num_enough(struct vdec_s *vdec) {
+	struct stream_buf_s *buf = vdec_stream_owner_buf(vdec);
 
-	if (vdec->vbuf.use_ptsserv) {
+	if (buf->use_ptsserv) {
 		return (pts_get_rec_num_bounded(PTS_TYPE_VIDEO,
 					vdec->input.total_rd_count, 2) >= 2);
 	} else {
 		u64 total_rd_count = vdec->input.total_rd_count;
+		u32 last = READ_ONCE(buf->last_offset[0]);
+		u32 previous = READ_ONCE(buf->last_offset[1]);
 
 		if (vdec->input.target == VDEC_INPUT_TARGET_VLD) {
 			//total_rd_count -= vdec->input.start;
 			/*just like use ptsserv, alway return true*/
 			return 1;
 		}
-		if ((total_rd_count >= vdec->vbuf.last_offset[0]) &&
-			(total_rd_count - vdec->vbuf.last_offset[0] < 0x80000000))
+		if ((total_rd_count >= last) &&
+			(total_rd_count - last < 0x80000000))
 			return 0;
-		else if ((total_rd_count >= vdec->vbuf.last_offset[1]) &&
-			(total_rd_count - vdec->vbuf.last_offset[1] < 0x80000000))
+		else if ((total_rd_count >= previous) &&
+			(total_rd_count - previous < 0x80000000))
 			return 0;
 
 		return 1;
@@ -3448,14 +3477,7 @@ unsigned long vdec_ready_to_run(struct vdec_s *vdec, unsigned long mask)
 		}
 		/* check streaming prepare level threshold if not EOS */
 		if (input && input_stream_based(input) && !input->eos) {
-			u32 rp, wp, level;
-
-			rp = STBUF_READ(&vdec->vbuf, get_rp);
-			wp = STBUF_READ(&vdec->vbuf, get_wp);
-			if (wp < rp)
-				level = input->size + wp - rp;
-			else
-				level = wp - rp;
+			u32 level = vdec_stream_get_level(vdec);
 
 			if ((level < input->prepare_level) &&
 				!vdec_check_rec_num_enough(vdec)) {

@@ -856,26 +856,6 @@ int vdec_input_add_chunk(struct vdec_input_s *input, const char *buf,
 		return -ENOMEM;
 	}
 
-	if ((vdec->hdr10p_data_valid == true) &&
-		(vdec->hdr10p_data_size != 0)) {
-		char *new_buf;
-		new_buf = kzalloc(vdec->hdr10p_data_size, GFP_ATOMIC);
-		if (new_buf) {
-			memcpy(new_buf, vdec->hdr10p_data_buf, vdec->hdr10p_data_size);
-			chunk->hdr10p_data_buf = new_buf;
-			chunk->hdr10p_data_size = vdec->hdr10p_data_size;
-		} else {
-			pr_err("%s:hdr10p data kzalloc size(%d) failed\n",
-				__func__, vdec->hdr10p_data_size);
-			chunk->hdr10p_data_buf = NULL;
-			chunk->hdr10p_data_size = 0;
-		}
-	} else {
-		chunk->hdr10p_data_buf = NULL;
-		chunk->hdr10p_data_size = 0;
-	}
-	vdec->hdr10p_data_valid = false;
-
 	chunk->magic = 0x4b554843;
 	if (vdec->pts_valid) {
 		chunk->pts = vdec->pts;
@@ -911,14 +891,28 @@ int vdec_input_add_chunk(struct vdec_input_s *input, const char *buf,
 		chunk->pading_size = need_pading_size;
 		if (vframe_chunk_fill(input, chunk, buf, count, block)) {
 			pr_err("vframe_chunk_fill failed\n");
-			if (chunk->hdr10p_data_buf != NULL) {
-				kfree(chunk->hdr10p_data_buf);
-				chunk->hdr10p_data_buf = NULL;
-				chunk->hdr10p_data_size = 0;
-			}
 			kfree(chunk);
 			return -EFAULT;
 		}
+	}
+
+	/* Match the frame written by the staging task. The caller consumes the
+	 * sidecar only after the chunk is queued, and keeps it on -EAGAIN. */
+	if (!vdec_secure(vdec)) {
+		if (vdec->hdr10p_data_valid) {
+			chunk->hdr10p_data_buf = kmemdup(vdec->hdr10p_data_buf,
+				vdec->hdr10p_data_size, GFP_KERNEL);
+			if (chunk->hdr10p_data_buf)
+				chunk->hdr10p_data_size = vdec->hdr10p_data_size;
+		}
+		if (vdec->cuva_data_valid) {
+			chunk->cuva_data_buf = kmemdup(vdec->cuva_data_buf,
+				vdec->cuva_data_size, GFP_KERNEL);
+			if (chunk->cuva_data_buf)
+				chunk->cuva_data_size = vdec->cuva_data_size;
+		}
+		chunk->dyn_hdr_transfer = vdec->dyn_hdr_transfer;
+		chunk->dyn_hdr_presentation_index = vdec->dyn_hdr_presentation_index;
 	}
 
 	flags = vdec_input_lock(input);
@@ -1063,6 +1057,11 @@ void vdec_input_release_chunk(struct vdec_input_s *input,
 		kfree(chunk->hdr10p_data_buf);
 		chunk->hdr10p_data_buf = NULL;
 		chunk->hdr10p_data_size = 0;
+	}
+	if (chunk->cuva_data_buf != NULL) {
+		kfree(chunk->cuva_data_buf);
+		chunk->cuva_data_buf = NULL;
+		chunk->cuva_data_size = 0;
 	}
 
 	list_del(&chunk->list);

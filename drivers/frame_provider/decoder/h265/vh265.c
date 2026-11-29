@@ -32,6 +32,7 @@
 #include <linux/amlogic/media/utils/amstream.h>
 #include <linux/amlogic/media/utils/vformat.h>
 #include <linux/amlogic/media/vfm/vframe.h>
+#include <linux/amlogic/media/vfm/av1_aux.h>
 #include <linux/amlogic/media/vfm/vframe_provider.h>
 #include <linux/amlogic/media/vfm/vframe_receiver.h>
 #include <linux/delay.h>
@@ -1285,6 +1286,8 @@ struct PIC_s {
 	bool ip_mode;
 	u32 hdr10p_data_size;
 	char *hdr10p_data_buf;
+	u16 cuva_data_size;
+	char *cuva_data_buf;
 	struct fence *fence;
 	bool show_frame;
 } /*PIC_t */;
@@ -3908,6 +3911,11 @@ static void uninit_pic_list(struct hevc_state_s *hevc)
 				pic->hdr10p_data_buf = NULL;
 				pic->hdr10p_data_size = 0;
 			}
+			if (pic->cuva_data_buf) {
+				vfree(pic->cuva_data_buf);
+				pic->cuva_data_buf = NULL;
+				pic->cuva_data_size = 0;
+			}
 			vfree(pic);
 			hevc->m_PIC[i] = NULL;
 		}
@@ -5980,16 +5988,21 @@ static void reset_pending_field_state(struct hevc_state_s *hevc)
 {
 	struct vframe_s *vf;
 	unsigned long flags;
-	char *bufs_to_free[VF_POOL_SIZE];
+	char *bufs_to_free[2 * VF_POOL_SIZE];
 	int free_count = 0;
 	int i;
 
 	spin_lock_irqsave(&hevc->queue_lock, flags);
 	while (kfifo_get(&hevc->pending_q, &vf)) {
-		if (vf && vf->hdr10p_data_buf && free_count < VF_POOL_SIZE) {
+		if (vf && vf->hdr10p_data_buf) {
 			bufs_to_free[free_count++] = vf->hdr10p_data_buf;
 			vf->hdr10p_data_buf = NULL;
 			vf->hdr10p_data_size = 0;
+		}
+		if (vf && vf->cuva_data_buf) {
+			bufs_to_free[free_count++] = vf->cuva_data_buf;
+			vf->cuva_data_buf = NULL;
+			vf->cuva_data_size = 0;
 		}
 		recycle_pending_vframe(hevc, vf);
 	}
@@ -7386,6 +7399,11 @@ static void hevc_local_uninit(struct hevc_state_s *hevc)
 			hevc->vfpool[i].hdr10p_data_buf = NULL;
 			hevc->vfpool[i].hdr10p_data_size = 0;
 		}
+		if (hevc->vfpool[i].cuva_data_buf) {
+			vfree(hevc->vfpool[i].cuva_data_buf);
+			hevc->vfpool[i].cuva_data_buf = NULL;
+			hevc->vfpool[i].cuva_data_size = 0;
+		}
 	}
 
 #ifdef SWAP_HEVC_UCODE
@@ -7645,12 +7663,13 @@ static int init_buf_spec(struct hevc_state_s *hevc)
 
 static int parse_sei(struct hevc_state_s *hevc, struct PIC_s *pic, char *sei_buf, uint32_t size)
 {
-	char *p = sei_buf;
-	char *p_sei;
+	const u8 *p = (u8 *)sei_buf;
+	const u8 *p_sei;
+	const u8 *end = p + size;
 	uint16_t header;
 	uint16_t nal_unit_type;
-	uint16_t payload_type = 0;
-	uint16_t payload_size = 0;
+	u32 payload_type;
+	u32 payload_size;
 	int i, j;
 
 	if (size < 2)
@@ -7661,24 +7680,24 @@ static int parse_sei(struct hevc_state_s *hevc, struct PIC_s *pic, char *sei_buf
 	nal_unit_type = header >> 9;
 	if ((nal_unit_type != NAL_UNIT_SEI) && (nal_unit_type != NAL_UNIT_SEI_SUFFIX))
 		return 0;
-	while (p + 4 <= sei_buf + size) {
+	while (end - p >= 2 && *p != 0x80) {
 		payload_type = 0;
 		payload_size = 0;
-		while (p < sei_buf + size && *p == 0xff) {
+		while (p < end && *p == 0xff) {
 			payload_type += *p++;
 		}
-		if (p < sei_buf + size)
+		if (p < end)
 			payload_type += *p++;
 
-		while (p < sei_buf + size && *p == 0xff) {
+		while (p < end && *p == 0xff) {
 			payload_size += *p++;
 		}
-		if (p < sei_buf + size)
+		if (p < end)
 			payload_size += *p++;
-		if (payload_size == 0)
+		if (!payload_size || payload_size > end - p)
 			break;
 
-		if (p + payload_size <= sei_buf + size) {
+		{
 			switch (payload_type) {
 
 			case SEI_PicTiming:
@@ -7692,8 +7711,13 @@ static int parse_sei(struct hevc_state_s *hevc, struct PIC_s *pic, char *sei_buf
 				}
 				break;
 
+			case SEI_Alternative_Transfer_Characteristics:
+				if (payload_size == 1)
+					hevc->alternative_transfer_characteristics = *p;
+				break;
+
 			case SEI_UserDataITU_T_T35:
-				if (payload_size < 6)
+				if (payload_size < 6 || payload_size > AML_DYN_HDR_MAX_PAYLOAD)
 					break;
 				p_sei = p;
 				if (p_sei[0] == 0xB5 && p_sei[1] == 0x00 && p_sei[2] == 0x3C && p_sei[3] == 0x00 && p_sei[4] == 0x01 && p_sei[5] == 0x04) {
@@ -7712,9 +7736,27 @@ static int parse_sei(struct hevc_state_s *hevc, struct PIC_s *pic, char *sei_buf
 						pic->hdr10p_data_buf = NULL;
 						pic->hdr10p_data_size = 0;
 					}
-				} else if (p_sei[0] == 0x26 && p_sei[1] == 0x00 && p_sei[2] == 0x04 && p_sei[3] == 0x00 && p_sei[4] == 0x05) {
+				} else if (p_sei[0] == 0x26 && p_sei[1] == 0x00 && p_sei[2] == 0x04 && p_sei[3] == 0x00 &&
+					   (p_sei[4] == 0x05 || p_sei[4] == 0x06)) {
+					char *new_buf;
+
 					hevc->sei_present_flag |= SEI_HDR_CUVA_MASK;
 					pic->sei_present_flag |= SEI_HDR_CUVA_MASK;
+					if (pic->cuva_data_buf) {
+						vfree(pic->cuva_data_buf);
+						pic->cuva_data_buf = NULL;
+						pic->cuva_data_size = 0;
+					}
+					if (payload_size <= AML_DYN_HDR_MAX_PAYLOAD) {
+						new_buf = vzalloc(payload_size);
+						if (new_buf) {
+							memcpy(new_buf, p_sei, payload_size);
+							pic->cuva_data_buf = new_buf;
+							pic->cuva_data_size = payload_size;
+						} else {
+							hevc_print(hevc, 0, "%s:cuva data vzalloc size(%d) fail\n", __func__, payload_size);
+						}
+					}
 
 					if (get_dbg_flag(hevc) & H265_DEBUG_PRINT_SEI) {
 						hevc_print(hevc, H265_DEBUG_PRINT_SEI, "hdr cuva data: (size %d)\n", payload_size);
@@ -8007,7 +8049,8 @@ static void vh265_seed_hdr_static(struct hevc_state_s *hevc, struct vframe_s *vf
 	u32 transfer = (vf->signal_type >> 8) & 0xff;
 	u32 primaries = (vf->signal_type >> 16) & 0xff;
 
-	if ((transfer == 16 || transfer == 0x30) && (primaries == 9 || primaries == 2)) {
+	if ((transfer == 16 || transfer == 18 || transfer == 0x30) &&
+	    (primaries == 9 || primaries == 2)) {
 		*mdc = hevc->container_mdcv;
 	} else {
 		mdc->present_flag = 0;
@@ -8018,9 +8061,9 @@ static void vh265_seed_hdr_static(struct hevc_state_s *hevc, struct vframe_s *vf
 static void set_frame_info(struct hevc_state_s *hevc, struct vframe_s *vf, struct PIC_s *pic)
 {
 	int i, j;
-	char *p;
-	unsigned size = 0;
-	unsigned type = 0;
+	const u8 *aux = (u8 *)pic->aux_data_buf;
+	u32 remaining = pic->aux_data_size;
+	struct av1_aux_record record;
 	struct vframe_master_display_colour_s *vf_dp = &vf->prop.master_display_colour;
 
 	vf->width = pic->width / get_double_write_ratio(hevc, pic->double_write_mode);
@@ -8030,43 +8073,40 @@ static void set_frame_info(struct hevc_state_s *hevc, struct vframe_s *vf, struc
 
 	vf->duration = hevc->frame_dur;
 	vf->duration_pulldown = 0;
-	vf->flag = 0;
+	vf->flag = pic->slice_type == I_SLICE ? VFRAME_FLAG_SYNCFRAME : 0;
 
 	hevc_update_vf_ratio_control(hevc, vf);
-	if (pic->aux_data_buf && pic->aux_data_size) {
-		/* parser sei */
-		p = pic->aux_data_buf;
-		while (p < pic->aux_data_buf + pic->aux_data_size - 8) {
-			size = get_unaligned_be32(p);
-			p += 4;
-			type = get_unaligned_be32(p);
-			p += 4;
-			if (type == 0x02000000) {
-				parse_sei(hevc, pic, p, size);
-				if (size > 42) // check for ateme
-					ateme_parse_sei(hevc, p, size);
-				else if (size == 32) // check for alternative transfer characteristics - hlg
-					alt_hlg_parse_sei(hevc, p, size);
-			}
-			p += size;
+	vf->dyn_hdr_present_mask = 0;
+	vf->src_fmt.sei_ptr = NULL;
+	vf->src_fmt.sei_size = 0;
+	vf->src_fmt.dual_layer = false;
+	while (aux && av1_aux_next(&aux, &remaining, &record)) {
+		/* The amports video receiver consumes Dolby aux from the picture.
+		 * Make it visible before its metadata parser decides on an output.
+		 */
+		if (record.type == DV_SEI && record.size &&
+		    !hevc->discard_dv_data) {
+			vf->dyn_hdr_present_mask |= VFRAME_DYN_HDR_DOVI;
+			vf->src_fmt.sei_ptr = pic->aux_data_buf;
+			vf->src_fmt.sei_size = pic->aux_data_size;
 		}
+		if (record.type != 0x02000000)
+			continue;
+		parse_sei(hevc, pic, (char *)record.payload, record.size);
+		if (record.size > 42)
+			ateme_parse_sei(hevc, (unsigned char *)record.payload, record.size);
+		else if (record.size == 32)
+			alt_hlg_parse_sei(hevc, (unsigned char *)record.payload, record.size);
 	}
 
 	if (hevc->video_signal_type & VIDEO_SIGNAL_TYPE_AVAILABLE_MASK) {
 		vf->signal_type = pic->video_signal_type;
-		if (pic->sei_present_flag & SEI_HDR10PLUS_MASK) {
-			u32 data;
-			data = vf->signal_type;
-			data = data & 0xFFFF00FF;
-			data = data | (0x30 << 8);
-			vf->signal_type = data;
-		}
 
 		if (pic->sei_present_flag & SEI_HDR_CUVA_MASK) {
 			u32 data;
 			data = vf->signal_type;
 			data = data & 0x7FFFFFFF;
-			data = data | (1 << 31);
+			data = data | BIT(31);
 			vf->signal_type = data;
 		}
 
@@ -8080,6 +8120,8 @@ static void set_frame_info(struct hevc_state_s *hevc, struct vframe_s *vf, struc
 		}
 	} else
 		vf->signal_type = 0;
+
+	vf->src_transfer_characteristic = (vf->signal_type >> 8) & 0xff;
 
 	hevc->video_signal_type_debug = vf->signal_type;
 	vh265_seed_hdr_static(hevc, vf);
@@ -8113,35 +8155,20 @@ static void set_frame_info(struct hevc_state_s *hevc, struct vframe_s *vf, struc
 		vdec_v4l_set_hdr_infos(ctx, &hdr);
 	}
 
-	if ((pic->sei_present_flag & SEI_HDR10PLUS_MASK) && (pic->hdr10p_data_buf != NULL) && (pic->hdr10p_data_size != 0)) {
-		char *new_buf;
-		new_buf = vzalloc(pic->hdr10p_data_size);
+	/* Transfer ownership. Each vframe releases its payload at put. */
+	vf->hdr10p_data_buf = pic->hdr10p_data_buf;
+	vf->hdr10p_data_size = pic->hdr10p_data_size;
+	pic->hdr10p_data_buf = NULL;
+	pic->hdr10p_data_size = 0;
+	if (vf->hdr10p_data_size)
+		vf->dyn_hdr_present_mask |= VFRAME_DYN_HDR_HDR10P;
 
-		if (new_buf) {
-			memcpy(new_buf, pic->hdr10p_data_buf, pic->hdr10p_data_size);
-
-			if (get_dbg_flag(hevc) & H265_DEBUG_PRINT_SEI) {
-				hevc_print(hevc, 0, "hdr10p data: (size %d)\n", pic->hdr10p_data_size);
-				for (i = 0; i < pic->hdr10p_data_size; i++) {
-					hevc_print_cont(hevc, 0, "%02x ", pic->hdr10p_data_buf[i]);
-					if (((i + 1) & 0xf) == 0)
-						hevc_print_cont(hevc, 0, "\n");
-				}
-				hevc_print_cont(hevc, 0, "\n");
-			}
-
-			vf->hdr10p_data_size = pic->hdr10p_data_size;
-			vf->hdr10p_data_buf = new_buf;
-		} else {
-			hevc_print(hevc, 0, "%s:hdr10p data vzalloc size(%d) fail\n", __func__, pic->hdr10p_data_size);
-			vf->hdr10p_data_buf = NULL;
-			vf->hdr10p_data_size = 0;
-		}
-
-		vfree(pic->hdr10p_data_buf);
-		pic->hdr10p_data_buf = NULL;
-		pic->hdr10p_data_size = 0;
-	}
+	vf->cuva_data_buf = pic->cuva_data_buf;
+	vf->cuva_data_size = pic->cuva_data_size;
+	pic->cuva_data_buf = NULL;
+	pic->cuva_data_size = 0;
+	if (vf->cuva_data_size)
+		vf->dyn_hdr_present_mask |= VFRAME_DYN_HDR_CUVA;
 
 	vf->sidebind_type = hevc->sidebind_type;
 	vf->sidebind_channel_id = hevc->sidebind_channel_id;
@@ -8370,6 +8397,7 @@ static void vh265_vf_put(struct vframe_s *vf, void *op_arg)
 	unsigned char index_top;
 	unsigned char index_bot;
 	char *hdr10p_buf_to_free = NULL;
+	char *cuva_buf_to_free = NULL;
 
 	if (vf && (vf_valid_check(vf, hevc) == false))
 		return;
@@ -8423,6 +8451,11 @@ static void vh265_vf_put(struct vframe_s *vf, void *op_arg)
 		vf->hdr10p_data_buf = NULL;
 		vf->hdr10p_data_size = 0;
 	}
+	if (vf->cuva_data_buf) {
+		cuva_buf_to_free = vf->cuva_data_buf;
+		vf->cuva_data_buf = NULL;
+		vf->cuva_data_size = 0;
+	}
 
 	if (index_top != 0xff && index_top < MAX_REF_PIC_NUM && hevc->m_PIC[index_top]) {
 		if (hevc->is_used_v4l)
@@ -8460,6 +8493,8 @@ static void vh265_vf_put(struct vframe_s *vf, void *op_arg)
 	spin_unlock_irqrestore(&hevc->queue_lock, flags);
 	if (hdr10p_buf_to_free)
 		vfree(hdr10p_buf_to_free);
+	if (cuva_buf_to_free)
+		vfree(cuva_buf_to_free);
 	hevc_invalidate_pic_state_cache(hevc);
 }
 
@@ -8553,6 +8588,7 @@ static struct vframe_s *process_pending_vframe(struct hevc_state_s *hevc, struct
 		int index1;
 		int index2;
 		char *hdr10p_buf_to_free = NULL;
+		char *cuva_buf_to_free = NULL;
 
 		/* do not pending more than 1 frame */
 		if (!kfifo_get(&hevc->pending_q, &vf)) {
@@ -8565,10 +8601,17 @@ static struct vframe_s *process_pending_vframe(struct hevc_state_s *hevc, struct
 			vf->hdr10p_data_buf = NULL;
 			vf->hdr10p_data_size = 0;
 		}
+		if (vf->cuva_data_buf) {
+			cuva_buf_to_free = vf->cuva_data_buf;
+			vf->cuva_data_buf = NULL;
+			vf->cuva_data_size = 0;
+		}
 		spin_unlock_irqrestore(&hevc->queue_lock, flags);
 
 		if (hdr10p_buf_to_free)
 			vfree(hdr10p_buf_to_free);
+		if (cuva_buf_to_free)
+			vfree(cuva_buf_to_free);
 
 		if (get_dbg_flag(hevc) & H265_DEBUG_PIC_STRUCT)
 			hevc_print(hevc, H265_DEBUG_PIC_STRUCT, "%s warning(1), vf=>display_q: (index 0x%x), vf 0x%px\n", __func__, vf->index, vf);
@@ -9480,6 +9523,8 @@ static int post_video_frame(struct vdec_s *vdec, struct PIC_s *pic)
 			memcpy(vf2, vf, sizeof(struct vframe_s));
 			vf2->hdr10p_data_buf = NULL;
 			vf2->hdr10p_data_size = 0;
+			vf2->cuva_data_buf = NULL;
+			vf2->cuva_data_size = 0;
 			vf2->hdr10_l1_session = 0;
 			vf2->hdr10_l1_frame_id = 0;
 
@@ -9524,10 +9569,14 @@ static int post_video_frame(struct vdec_s *vdec, struct PIC_s *pic)
 			memcpy(vf3, vf, sizeof(struct vframe_s));
 			vf2->hdr10p_data_buf = NULL;
 			vf2->hdr10p_data_size = 0;
+			vf2->cuva_data_buf = NULL;
+			vf2->cuva_data_size = 0;
 			vf2->hdr10_l1_session = 0;
 			vf2->hdr10_l1_frame_id = 0;
 			vf3->hdr10p_data_buf = NULL;
 			vf3->hdr10p_data_size = 0;
+			vf3->cuva_data_buf = NULL;
+			vf3->cuva_data_size = 0;
 			vf3->hdr10_l1_session = 0;
 			vf3->hdr10_l1_frame_id = 0;
 
@@ -9751,6 +9800,11 @@ static int post_video_frame(struct vdec_s *vdec, struct PIC_s *pic)
 		if (hevc->is_used_v4l)
 			update_vframe_src_fmt(vf, hevc->m_PIC[index]->aux_data_buf, hevc->m_PIC[index]->aux_data_size, hevc->dv_duallayer, hevc->provider_name,
 					      NULL);
+		else if (vdec->slave && !hevc->discard_dv_data) {
+			/* A paired Dolby decoder may deliver the RPU in the EL. */
+			vf->dyn_hdr_present_mask |= VFRAME_DYN_HDR_DOVI;
+			vf->src_fmt.dual_layer = true;
+		}
 
 		if (hevc->kpi_first_i_decoded == 0) {
 			hevc->kpi_first_i_decoded = 1;

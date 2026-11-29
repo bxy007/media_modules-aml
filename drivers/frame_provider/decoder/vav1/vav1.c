@@ -685,6 +685,7 @@ struct vav1_aux {
 struct vav1_dynamic_metadata {
 	struct av1_aux_record dovi;
 	struct av1_aux_record hdr10plus;
+	struct av1_aux_record cuva;
 };
 
 struct AV1HW_s {
@@ -769,7 +770,10 @@ struct AV1HW_s {
 	dma_addr_t aux_phy_addr;
 	struct vav1_aux pending_dovi;
 	struct vav1_aux pending_hdr10plus;
+	struct vav1_aux pending_cuva;
 	struct vav1_aux presentation_aux;
+	struct vav1_aux presentation_hdr10plus;
+	struct vav1_aux presentation_cuva;
 	const struct PIC_BUFFER_CONFIG_s *presentation_pic;
 	u32 presentation_signal;
 #if (defined DEBUG_UCODE_LOG) || (defined DEBUG_CMD)
@@ -813,6 +817,8 @@ struct AV1HW_s {
 	int orig_double_write_mode;
 	struct vframe_s vfpool[VF_POOL_SIZE];
 	struct vav1_aux vf_aux[VF_POOL_SIZE];
+	struct vav1_aux vf_hdr10p_aux[VF_POOL_SIZE];
+	struct vav1_aux vf_cuva_aux[VF_POOL_SIZE];
 	DECLARE_BITMAP(vf_held, VF_POOL_SIZE);
 	DECLARE_BITMAP(vf_retired, VF_POOL_SIZE);
 	u32 vf_pre_count;
@@ -2469,6 +2475,8 @@ static void vav1_clear_aux(struct vav1_aux *aux)
 static void vav1_clear_presentation(struct AV1HW_s *hw)
 {
 	vav1_clear_aux(&hw->presentation_aux);
+	vav1_clear_aux(&hw->presentation_hdr10plus);
+	vav1_clear_aux(&hw->presentation_cuva);
 	hw->presentation_pic = NULL;
 }
 
@@ -2476,6 +2484,7 @@ static void vav1_clear_pending_aux(struct AV1HW_s *hw)
 {
 	vav1_clear_aux(&hw->pending_dovi);
 	vav1_clear_aux(&hw->pending_hdr10plus);
+	vav1_clear_aux(&hw->pending_cuva);
 }
 
 static void dump_aux_buf(struct AV1HW_s *hw, const u16 *words, u32 bytes)
@@ -6246,6 +6255,8 @@ static void parse_metadata(struct AV1HW_s *hw, const u8 *data, u32 size,
 				dynamic->dovi = record;
 			else if (av1_aux_is_hdr10plus(&record))
 				dynamic->hdr10plus = record;
+			else if (av1_aux_is_cuva(&record))
+				dynamic->cuva = record;
 			break;
 		}
 	}
@@ -6300,6 +6311,8 @@ static void vav1_collect_prefix_aux(struct AV1HW_s *hw,
 	}
 
 	if (show_frame || show_existing) {
+		u32 transfer = (hw->video_signal_type >> 8) & 0xff;
+
 		/* Current header and reference records take precedence over carry. */
 		if (!dynamic.dovi.data)
 			parse_metadata(hw, hw->pending_dovi.data, hw->pending_dovi.size,
@@ -6307,16 +6320,22 @@ static void vav1_collect_prefix_aux(struct AV1HW_s *hw,
 		if (!dynamic.hdr10plus.data)
 			parse_metadata(hw, hw->pending_hdr10plus.data,
 				       hw->pending_hdr10plus.size, NULL, &dynamic);
+		if (!dynamic.cuva.data)
+			parse_metadata(hw, hw->pending_cuva.data,
+				       hw->pending_cuva.size, NULL, &dynamic);
 		if (dynamic.dovi.data && !hw->discard_dv_data)
 			vav1_copy_aux_record(&hw->presentation_aux, &dynamic.dovi);
-		else if (((hw->video_signal_type >> 8) & 0xff) == 16)
-			vav1_copy_aux_record(&hw->presentation_aux, &dynamic.hdr10plus);
+		if (dynamic.hdr10plus.data && (transfer == 16 || transfer == 0))
+			vav1_copy_aux_record(&hw->presentation_hdr10plus, &dynamic.hdr10plus);
+		if (dynamic.cuva.data && (transfer == 16 || transfer == 18 || transfer == 0))
+			vav1_copy_aux_record(&hw->presentation_cuva, &dynamic.cuva);
 		hw->presentation_pic = pic;
 		hw->presentation_signal = hw->video_signal_type;
 		vav1_clear_pending_aux(hw);
 	} else {
 		vav1_copy_aux_record(&hw->pending_dovi, &dynamic.dovi);
 		vav1_copy_aux_record(&hw->pending_hdr10plus, &dynamic.hdr10plus);
+		vav1_copy_aux_record(&hw->pending_cuva, &dynamic.cuva);
 	}
 
 	if (show_existing)
@@ -6331,42 +6350,80 @@ static void vav1_clear_vf_aux(struct AV1HW_s *hw, struct vframe_s *vf)
 	clear_bit(slot, hw->vf_held);
 	clear_bit(slot, hw->vf_retired);
 	vav1_clear_aux(&hw->vf_aux[slot]);
+	vav1_clear_aux(&hw->vf_hdr10p_aux[slot]);
+	vav1_clear_aux(&hw->vf_cuva_aux[slot]);
 	clear_vframe_src_fmt(vf);
 }
 
 static void vav1_set_vf_aux(struct AV1HW_s *hw, struct vframe_s *vf,
 			   const struct PIC_BUFFER_CONFIG_s *pic)
 {
-	struct vav1_aux *aux = &hw->vf_aux[vf - hw->vfpool];
+	unsigned int slot = vf - hw->vfpool;
+	struct vav1_aux *aux = &hw->vf_aux[slot];
+	struct vav1_aux *hdr10p_aux = &hw->vf_hdr10p_aux[slot];
+	struct vav1_aux *cuva_aux = &hw->vf_cuva_aux[slot];
 	struct av1_aux_record record;
 	const u8 *data;
 	u32 size;
 	unsigned long flags;
 
 	vf->discard_dv_data = hw->discard_dv_data;
+	vf->dyn_hdr_present_mask = 0;
+	vf->src_transfer_characteristic = (vf->signal_type >> 8) & 0xff;
 	if (hw->presentation_pic != pic)
 		return;
 	vf->signal_type = hw->presentation_signal;
-	if (!hw->presentation_aux.data)
+	vf->src_transfer_characteristic = (vf->signal_type >> 8) & 0xff;
+	if (!hw->presentation_aux.data &&
+	    !hw->presentation_hdr10plus.data &&
+	    !hw->presentation_cuva.data) {
+		hw->presentation_pic = NULL;
 		return;
+	}
 	spin_lock_irqsave(&hw->newframe_q_lock, flags);
 	*aux = hw->presentation_aux;
+	*hdr10p_aux = hw->presentation_hdr10plus;
+	*cuva_aux = hw->presentation_cuva;
 	spin_unlock_irqrestore(&hw->newframe_q_lock, flags);
 	hw->presentation_aux.data = NULL;
 	hw->presentation_aux.size = 0;
+	hw->presentation_hdr10plus.data = NULL;
+	hw->presentation_hdr10plus.size = 0;
+	hw->presentation_cuva.data = NULL;
+	hw->presentation_cuva.size = 0;
 	hw->presentation_pic = NULL;
 
-	data = aux->data;
-	size = aux->size;
-	if (av1_aux_next(&data, &size, &record) && av1_aux_is_hdr10plus(&record)) {
-		size = av1_aux_payload_size(&record);
-		if (record.payload[size - 1] == 0x80)
-			size--;
-		vf->hdr10p_data_buf = (char *)record.payload;
-		vf->hdr10p_data_size = size;
-		vf->signal_type = (vf->signal_type & ~0xff00U) | (0x30 << 8);
+	if (hdr10p_aux->data) {
+		data = hdr10p_aux->data;
+		size = hdr10p_aux->size;
+		if (av1_aux_next(&data, &size, &record) && av1_aux_is_hdr10plus(&record)) {
+			size = av1_aux_payload_size(&record);
+			if (size <= AML_DYN_HDR_MAX_PAYLOAD) {
+				vf->hdr10p_data_buf = (char *)record.payload;
+				vf->hdr10p_data_size = size;
+				vf->dyn_hdr_present_mask |= VFRAME_DYN_HDR_HDR10P;
+				vf->flag |= VFRAME_FLAG_AV1_AUX;
+			}
+		}
 	}
-	vf->flag |= VFRAME_FLAG_AV1_AUX;
+
+	if (cuva_aux->data) {
+		data = cuva_aux->data;
+		size = cuva_aux->size;
+		if (av1_aux_next(&data, &size, &record) && av1_aux_is_cuva(&record)) {
+			size = av1_aux_payload_size(&record);
+			if (size <= AML_DYN_HDR_MAX_PAYLOAD) {
+				vf->cuva_data_buf = (char *)record.payload;
+				vf->cuva_data_size = size;
+				vf->dyn_hdr_present_mask |= VFRAME_DYN_HDR_CUVA;
+				vf->signal_type |= BIT(31);
+				vf->flag |= VFRAME_FLAG_AV1_AUX;
+			}
+		}
+	}
+
+	if (aux->data)
+		vf->flag |= VFRAME_FLAG_AV1_AUX;
 	update_vframe_src_fmt(vf, aux->data, aux->size, false, hw->provider_name, NULL);
 }
 
@@ -6384,12 +6441,12 @@ static void vav1_parse_hdr_config(const char *config,
 	int transfer, primaries, matrix;
 
 	*signal = 0;
-	if (!vdec_parse_hdr_static_config(config, seed))
-		return;
+	vdec_parse_hdr_static_config(config, seed);
 
-	if (!get_config_int(config, "mTransfer", &transfer) && transfer == 16 &&
+	if (!get_config_int(config, "mTransfer", &transfer) &&
+	    (transfer == 16 || transfer == 18) &&
 	    !get_config_int(config, "mPrimaries", &primaries) && primaries == 9 &&
-	    !get_config_int(config, "mMatrix", &matrix) && matrix == 9)
+	    !get_config_int(config, "mMatrix", &matrix) && (matrix == 9 || matrix == 10))
 		*signal = (primaries << 16) | (transfer << 8) | matrix;
 }
 
@@ -6397,7 +6454,8 @@ static void set_frame_info(struct AV1HW_s *hw, struct vframe_s *vf, struct PIC_B
 {
 	vf->duration = hw->frame_dur;
 	vf->duration_pulldown = 0;
-	vf->flag = 0;
+	vf->flag = pic->slice_type == KEY_FRAME && !hw->common.show_existing_frame ?
+		VFRAME_FLAG_SYNCFRAME : 0;
 	vf->prop.master_display_colour = hw->vf_dp;
 	vf->signal_type = hw->video_signal_type;
 	vav1_set_vf_aux(hw, vf, pic);

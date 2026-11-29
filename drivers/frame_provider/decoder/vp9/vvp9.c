@@ -617,9 +617,6 @@ struct PIC_BUFFER_CONFIG_s {
 	/* vdec sync. */
 	struct fence *fence;
 
-	/* hdr10 plus data */
-	u32 hdr10p_data_size;
-	char *hdr10p_data_buf;
 } PIC_BUFFER_CONFIG;
 
 enum BITSTREAM_PROFILE {
@@ -7379,19 +7376,43 @@ static void set_canvas(struct VP9Decoder_s *pbi,
 }
 
 
-static void set_frame_info(struct VP9Decoder_s *pbi, struct vframe_s *vf)
+static void set_frame_info(struct VP9Decoder_s *pbi, struct vframe_s *vf,
+			   struct PIC_BUFFER_CONFIG_s *pic_config)
 {
+	struct vframe_chunk_s *chunk = pbi->chunk;
+	bool use_sidecar = chunk &&
+		chunk->dyn_hdr_presentations_seen == chunk->dyn_hdr_presentation_index;
+	u8 transfer;
+
+	if (chunk && chunk->dyn_hdr_presentations_seen < U8_MAX)
+		chunk->dyn_hdr_presentations_seen++;
+
 	vf->duration = pbi->frame_dur;
 	vf->duration_pulldown = 0;
-	vf->flag = 0;
+	vf->flag = pic_config && pic_config->slice_type == KEY_FRAME &&
+		!pbi->common.show_existing_frame ? VFRAME_FLAG_SYNCFRAME : 0;
 	vf->prop.master_display_colour = pbi->vf_dp;
 	vf->signal_type = pbi->video_signal_type;
+	vf->dyn_hdr_present_mask = 0;
 	if (vf->compWidth && vf->compHeight)
 		pbi->frame_ar = vf->compHeight * 0x100 / vf->compWidth;
 	ar = min_t(u32, pbi->frame_ar, DISP_RATIO_ASPECT_RATIO_MAX);
 	vf->ratio_control = (ar << DISP_RATIO_ASPECT_RATIO_BIT);
 	vf->sar_width = 1;
 	vf->sar_height = 1;
+
+	transfer = (vf->signal_type >> 8) & 0xff;
+	if (use_sidecar && chunk->dyn_hdr_transfer)
+		transfer = chunk->dyn_hdr_transfer;
+	else if (!transfer && use_sidecar && chunk->hdr10p_data_size)
+		transfer = 16; /* legacy VP9 HDR10+ sidecar, without an explicit transfer */
+
+	if (transfer == 16 || transfer == 18) {
+		if (!(vf->signal_type & BIT(24)))
+			vf->signal_type = BIT(29) | (5 << 26) | BIT(24) | (9 << 16) | 9;
+		vf->signal_type = (vf->signal_type & ~0xff00U) | (transfer << 8);
+	}
+	vf->src_transfer_characteristic = transfer;
 
 	if (pbi->is_used_v4l && pbi->vf_dp.present_flag) {
 		struct aml_vdec_hdr_infos hdr;
@@ -7404,48 +7425,28 @@ static void set_frame_info(struct VP9Decoder_s *pbi, struct vframe_s *vf)
 		vdec_v4l_set_hdr_infos(ctx, &hdr);
 	}
 
-	if ((pbi->chunk != NULL) && (pbi->chunk->hdr10p_data_buf != NULL)
-		&& (pbi->chunk->hdr10p_data_size != 0)) {
-		char *new_buf;
-		int i = 0;
-		new_buf = vzalloc(pbi->chunk->hdr10p_data_size);
-
-		if (new_buf) {
-			memcpy(new_buf, pbi->chunk->hdr10p_data_buf, pbi->chunk->hdr10p_data_size);
-			if (debug & VP9_DEBUG_BUFMGR_MORE) {
-				vp9_print(pbi, VP9_DEBUG_BUFMGR_MORE,
-					"hdr10p data: (size %d)\n",
-					pbi->chunk->hdr10p_data_size);
-				for (i = 0; i < pbi->chunk->hdr10p_data_size; i++) {
-					vp9_print(pbi, VP9_DEBUG_BUFMGR_MORE,
-						"%02x ", pbi->chunk->hdr10p_data_buf[i]);
-					if (((i + 1) & 0xf) == 0)
-						vp9_print(pbi, VP9_DEBUG_BUFMGR_MORE, "\n");
-				}
-				vp9_print(pbi, VP9_DEBUG_BUFMGR_MORE, "\n");
-			}
-
-			vf->hdr10p_data_size = pbi->chunk->hdr10p_data_size;
-			vf->hdr10p_data_buf = new_buf;
-			pbi->video_signal_type = (1 << 29)
-					| (5 << 26)
-					| (0 << 25)
-					| (1 << 24)
-					| (9 << 16)
-					| (0x30 << 8)
-					| (9 << 0);
-			vf->signal_type = pbi->video_signal_type;
-		} else {
-			vp9_print(pbi, 0, "%s:hdr10p data vzalloc size(%d) fail\n",
-				__func__, pbi->chunk->hdr10p_data_size);
-			vf->hdr10p_data_size = pbi->chunk->hdr10p_data_size;
-			vf->hdr10p_data_buf = new_buf;
+	/* Metadata applies to one visible subframe in this chunk. Never store it
+	 * in a reference picture: show_existing_frame can have new side data. */
+	if (use_sidecar && chunk->hdr10p_data_size &&
+	    chunk->hdr10p_data_size <= AML_DYN_HDR_MAX_PAYLOAD && transfer == 16) {
+		vf->hdr10p_data_buf = vmalloc(chunk->hdr10p_data_size);
+		if (vf->hdr10p_data_buf) {
+			memcpy(vf->hdr10p_data_buf, chunk->hdr10p_data_buf, chunk->hdr10p_data_size);
+			vf->hdr10p_data_size = chunk->hdr10p_data_size;
+			vf->dyn_hdr_present_mask |= VFRAME_DYN_HDR_HDR10P;
 		}
-
-		kfree(pbi->chunk->hdr10p_data_buf);
-		pbi->chunk->hdr10p_data_buf = NULL;
-		pbi->chunk->hdr10p_data_size = 0;
 	}
+	if (use_sidecar && chunk->cuva_data_size && (transfer == 16 || transfer == 18)) {
+		vf->cuva_data_buf = vmalloc(chunk->cuva_data_size);
+		if (vf->cuva_data_buf) {
+			memcpy(vf->cuva_data_buf, chunk->cuva_data_buf, chunk->cuva_data_size);
+			vf->cuva_data_size = chunk->cuva_data_size;
+			vf->dyn_hdr_present_mask |= VFRAME_DYN_HDR_CUVA;
+			vf->signal_type |= BIT(31);
+		}
+	}
+	if (vf->dyn_hdr_present_mask)
+		update_vframe_src_fmt(vf, NULL, 0, false, pbi->provider_name, NULL);
 
 	vf->sidebind_type = pbi->sidebind_type;
 	vf->sidebind_channel_id = pbi->sidebind_channel_id;
@@ -7568,6 +7569,11 @@ static void vvp9_vf_put(struct vframe_s *vf, void *op_arg)
 		vfree(vf->hdr10p_data_buf);
 		vf->hdr10p_data_buf = NULL;
 		vf->hdr10p_data_size = 0;
+	}
+	if (vf->cuva_data_buf) {
+		vfree(vf->cuva_data_buf);
+		vf->cuva_data_buf = NULL;
+		vf->cuva_data_size = 0;
 	}
 
 	kfifo_put(&pbi->newframe_q, (const struct vframe_s *)vf);
@@ -8070,7 +8076,7 @@ static int prepare_display_buf(struct VP9Decoder_s *pbi,
 		}
 		vf->compWidth = pic_config->y_crop_width;
 		vf->compHeight = pic_config->y_crop_height;
-		set_frame_info(pbi, vf);
+		set_frame_info(pbi, vf, pic_config);
 		if (force_fps & 0x100) {
 			u32 rate = force_fps & 0xff;
 
@@ -11658,8 +11664,18 @@ static int ammvdec_vp9_probe(struct platform_device *pdev)
 					| (0 << 25)	/* limit */
 					| (1 << 24)	/* color available */
 					| (9 << 16)	/* 2020 */
-					| (transfer_val << 8)	/* 2084 */
+					| (transfer_val << 8)	/* 2084 / HLG */
 					| (9 << 0);	/* 2020 */
+		} else if (get_config_int(pdata->config, "mTransfer",
+				&transfer_val) == 0 &&
+				(transfer_val == 16 || transfer_val == 18)) {
+			pbi->video_signal_type = (1 << 29)
+					| (5 << 26)
+					| (0 << 25)
+					| (1 << 24)
+					| (9 << 16)
+					| (transfer_val << 8)
+					| (9 << 0);
 		}
 		pbi->vf_dp = vf_dp;
 	} else

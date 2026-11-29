@@ -2139,6 +2139,12 @@ static long amstream_ioctl_get(struct port_priv_s *priv, ulong arg)
 	case AMSTREAM_GET_FREED_HANDLE:
 		parm.data_32 = vdec_input_get_freed_handle(priv->vdec);
 		break;
+	case AMSTREAM_GET_HDR_SESSION_COOKIE:
+		parm.data_32 = priv->vdec ? priv->vdec->hdr_session_cookie : 0;
+		break;
+	case AMSTREAM_GET_HDR_SESSION_EPOCH:
+		parm.data_32 = priv->vdec ? READ_ONCE(priv->vdec->hdr_session_epoch) : 0;
+		break;
 	case AMSTREAM_GET_OFFSET:
 #ifdef VDEC_FCC_SUPPORT
 		mutex_lock(&fcc.mutex);
@@ -2750,6 +2756,73 @@ static long amstream_ioctl_get_ptr(struct port_priv_s *priv, ulong arg)
 	return r;
 
 }
+static int amstream_set_dyn_hdr(struct vdec_s *vdec,
+			       const struct am_ioctl_parm_ptr *parm)
+{
+	struct aml_dyn_hdr_sidecar_v1 hdr;
+	const char __user *data = parm->pointer;
+	u8 mask;
+	int ret = -EINVAL;
+
+	mutex_lock(&vdec->dyn_hdr_mutex);
+	if (vdec->dyn_hdr_owner && task_pid(current) != vdec->dyn_hdr_owner) {
+		ret = -EBUSY;
+		goto out;
+	}
+	vdec_clear_dyn_hdr(vdec);
+
+	if (!data || parm->len < sizeof(hdr) ||
+	    parm->len > sizeof(hdr) + 2 * AML_DYN_HDR_MAX_PAYLOAD)
+		goto out;
+	if (copy_from_user(&hdr, data, sizeof(hdr))) {
+		ret = -EFAULT;
+		goto out;
+	}
+	if (hdr.magic != AML_DYN_HDR_SIDECAR_MAGIC ||
+	    hdr.version != AML_DYN_HDR_SIDECAR_VERSION || hdr.reserved ||
+	    hdr.hdr10plus_size > AML_DYN_HDR_MAX_PAYLOAD ||
+	    hdr.cuva_size > AML_DYN_HDR_MAX_PAYLOAD ||
+	    parm->len != sizeof(hdr) + hdr.hdr10plus_size + hdr.cuva_size ||
+	    hdr.presentation_index > 7 ||
+	    (hdr.transfer_characteristic && hdr.transfer_characteristic != 16 &&
+	     hdr.transfer_characteristic != 18))
+		goto out;
+	if (hdr.session_epoch != READ_ONCE(vdec->hdr_session_epoch)) {
+		ret = -ESTALE;
+		goto out;
+	}
+
+	mask = (hdr.hdr10plus_size ? VFRAME_DYN_HDR_HDR10P : 0) |
+		(hdr.cuva_size ? VFRAME_DYN_HDR_CUVA : 0);
+	if (mask != hdr.present_mask)
+		goto out;
+	if (!hdr.expected_write_size) {
+		ret = (mask || hdr.transfer_characteristic || hdr.presentation_index) ?
+			-EINVAL : 0;
+		goto out;
+	}
+	data += sizeof(hdr);
+	if (copy_from_user(vdec->hdr10p_data_buf, data, hdr.hdr10plus_size) ||
+	    copy_from_user(vdec->cuva_data_buf, data + hdr.hdr10plus_size, hdr.cuva_size)) {
+		ret = -EFAULT;
+		goto out;
+	}
+
+	vdec->hdr10p_data_size = hdr.hdr10plus_size;
+	vdec->hdr10p_data_valid = hdr.hdr10plus_size != 0;
+	vdec->cuva_data_size = hdr.cuva_size;
+	vdec->cuva_data_valid = hdr.cuva_size != 0;
+	vdec->dyn_hdr_epoch = hdr.session_epoch;
+	vdec->dyn_hdr_transfer = hdr.transfer_characteristic;
+	vdec->dyn_hdr_presentation_index = hdr.presentation_index;
+	vdec->dyn_hdr_expected_write_size = hdr.expected_write_size;
+	vdec->dyn_hdr_owner = get_pid(task_pid(current));
+	ret = 0;
+out:
+	mutex_unlock(&vdec->dyn_hdr_mutex);
+	return ret;
+}
+
 static long amstream_ioctl_set_ptr(struct port_priv_s *priv, ulong arg)
 {
 	struct stream_port_s *this = priv->port;
@@ -2760,7 +2833,7 @@ static long amstream_ioctl_set_ptr(struct port_priv_s *priv, ulong arg)
 		((void *)&parm, (void *)arg,
 		 sizeof(parm))) {
 		pr_err("[%s]%d, arg err\n", __func__, __LINE__);
-		r = -EFAULT;
+		return -EFAULT;
 	}
 	switch (parm.cmd) {
 	case AMSTREAM_SET_PTR_AUDIO_INFO:
@@ -2794,25 +2867,30 @@ static long amstream_ioctl_set_ptr(struct port_priv_s *priv, ulong arg)
 			r = -EINVAL;
 		break;
 	case AMSTREAM_SET_PTR_HDR10P_DATA:
-		if ((this->type & PORT_TYPE_VIDEO) && (this->type & PORT_TYPE_FRAME)) {
-			if (!parm.pointer || (parm.len <= 0) ||
-				(parm.len > PAGE_SIZE)) {
-				r = -EINVAL;
+		if (!(this->type & PORT_TYPE_VIDEO) || !(this->type & PORT_TYPE_FRAME) ||
+		    !priv->vdec || vdec_secure(priv->vdec) || !parm.pointer ||
+		    parm.len <= 0 || parm.len > PAGE_SIZE)
+			return -EINVAL;
+
+		mutex_lock(&priv->vdec->dyn_hdr_mutex);
+		if (priv->vdec->dyn_hdr_owner) {
+			r = -EBUSY;
+		} else {
+			vdec_clear_dyn_hdr(priv->vdec);
+			if (copy_from_user(priv->vdec->hdr10p_data_buf, parm.pointer, parm.len)) {
+				r = -EFAULT;
 			} else {
-				r = copy_from_user(priv->vdec->hdr10p_data_buf,
-						parm.pointer, parm.len);
-				if (r) {
-					priv->vdec->hdr10p_data_size = 0;
-					priv->vdec->hdr10p_data_valid = false;
-					r = -EINVAL;
-				} else {
-					priv->vdec->hdr10p_data_size = parm.len;
-					priv->vdec->hdr10p_data_valid = true;
-				}
+				priv->vdec->hdr10p_data_size = parm.len;
+				priv->vdec->hdr10p_data_valid = true;
 			}
-		} else
-			r = -EINVAL;
+		}
+		mutex_unlock(&priv->vdec->dyn_hdr_mutex);
 		break;
+	case AMSTREAM_SET_PTR_DYN_HDR_DATA:
+		if (!(this->type & PORT_TYPE_VIDEO) || !(this->type & PORT_TYPE_FRAME) ||
+		    !priv->vdec || vdec_secure(priv->vdec))
+			return -EINVAL;
+		return amstream_set_dyn_hdr(priv->vdec, &parm);
 	default:
 		r = -ENOIOCTLCMD;
 		break;

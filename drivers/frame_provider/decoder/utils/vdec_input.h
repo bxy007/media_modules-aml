@@ -65,6 +65,11 @@ struct vframe_chunk_s {
 	struct vframe_block_list_s *block;
 	u32 hdr10p_data_size;
 	char *hdr10p_data_buf;
+	u16 cuva_data_size;
+	char *cuva_data_buf;
+	u8 dyn_hdr_transfer;
+	u8 dyn_hdr_presentation_index;
+	u8 dyn_hdr_presentations_seen;
 };
 
 #define VDEC_INPUT_TARGET_VLD           0

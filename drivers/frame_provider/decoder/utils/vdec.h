@@ -378,6 +378,17 @@ struct vdec_s {
 	u32 hdr10p_data_size;
 	char hdr10p_data_buf[PAGE_SIZE];
 	bool hdr10p_data_valid;
+	u16 cuva_data_size;
+	char cuva_data_buf[512];
+	bool cuva_data_valid;
+	u8 dyn_hdr_transfer;
+	u8 dyn_hdr_presentation_index;
+	struct mutex dyn_hdr_mutex;
+	struct pid *dyn_hdr_owner;
+	u32 dyn_hdr_expected_write_size;
+	u32 dyn_hdr_epoch;
+	u32 hdr_session_cookie;
+	u32 hdr_session_epoch;
 	u32 profile_idc;
 	u32 level_idc;
 #ifdef VDEC_FCC_SUPPORT
@@ -475,7 +486,8 @@ extern int vdec_set_video_path(struct vdec_s *vdec, int video_path);
 extern int vdec_set_receive_id(struct vdec_s *vdec, int receive_id);
 
 /* add frame data to input chain */
-extern int vdec_write_vframe(struct vdec_s *vdec, const char *buf,
+extern void vdec_clear_dyn_hdr(struct vdec_s *vdec);
+int vdec_write_vframe(struct vdec_s *vdec, const char *buf,
 				size_t count);
 
 extern int vdec_write_vframe_with_dma(struct vdec_s *vdec,

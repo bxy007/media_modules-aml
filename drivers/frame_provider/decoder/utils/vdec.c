@@ -29,6 +29,7 @@
 #include <linux/amlogic/iomap.h>
 #include <linux/amlogic/media/canvas/canvas.h>
 #include <linux/amlogic/media/vfm/vframe.h>
+#include <linux/amlogic/media/amdolbyvision/dolby_vision.h>
 #include <linux/amlogic/media/vfm/vframe_provider.h>
 #include <linux/amlogic/media/vfm/vframe_receiver.h>
 #include <linux/amlogic/media/video_sink/ionvideo_ext.h>
@@ -84,6 +85,8 @@
 
 static DEFINE_MUTEX(vdec_mutex);
 static DEFINE_MUTEX(vdec_run_mutex);
+static atomic_t vdec_next_hdr_session_cookie = ATOMIC_INIT(0);
+static atomic64_t vdec_next_hdr_frame_id = ATOMIC64_INIT(0);
 
 #define MC_SIZE (4096 * 4)
 #define CMA_ALLOC_SIZE SZ_64M
@@ -1135,6 +1138,7 @@ struct vdec_s *vdec_create(struct stream_port_s *port,
 		vdec->sys_info = &vdec->sys_info_store;
 
 		INIT_LIST_HEAD(&vdec->list);
+		mutex_init(&vdec->dyn_hdr_mutex);
 		init_completion(&vdec->inactive_done);
 		complete_all(&vdec->inactive_done);
 
@@ -1151,6 +1155,13 @@ struct vdec_s *vdec_create(struct stream_port_s *port,
 			vdec->master = master;
 			master->slave = vdec;
 			master->sched = 1;
+			vdec->hdr_session_cookie = master->hdr_session_cookie;
+			vdec->hdr_session_epoch = master->hdr_session_epoch;
+		} else {
+			vdec->hdr_session_cookie = (u32)atomic_inc_return(&vdec_next_hdr_session_cookie);
+			if (vdec->hdr_session_cookie == 0)
+				vdec->hdr_session_cookie = (u32)atomic_inc_return(&vdec_next_hdr_session_cookie);
+			vdec->hdr_session_epoch = 1;
 		}
 		if (enable_mvdec_info) {
 			vdec->mvfrm = (struct vdec_frames_s *)
@@ -1253,10 +1264,45 @@ int vdec_set_receive_id(struct vdec_s *vdec, int receive_id)
 }
 EXPORT_SYMBOL(vdec_set_receive_id);
 
-/* add frame data to input chain */
+/* Caller holds dyn_hdr_mutex, or is destroying an unreferenced decoder. */
+void vdec_clear_dyn_hdr(struct vdec_s *vdec)
+{
+	put_pid(vdec->dyn_hdr_owner);
+	vdec->dyn_hdr_owner = NULL;
+	vdec->hdr10p_data_valid = false;
+	vdec->hdr10p_data_size = 0;
+	vdec->cuva_data_valid = false;
+	vdec->cuva_data_size = 0;
+	vdec->dyn_hdr_transfer = 0;
+	vdec->dyn_hdr_presentation_index = 0;
+	vdec->dyn_hdr_expected_write_size = 0;
+	vdec->dyn_hdr_epoch = 0;
+}
+EXPORT_SYMBOL(vdec_clear_dyn_hdr);
+
+/* There is one user frame write per chunk on a non-secure frame port. */
 int vdec_write_vframe(struct vdec_s *vdec, const char *buf, size_t count)
 {
-	return vdec_input_add_frame(&vdec->input, buf, count);
+	int ret;
+
+	mutex_lock(&vdec->dyn_hdr_mutex);
+	if (vdec->dyn_hdr_owner && task_pid(current) != vdec->dyn_hdr_owner) {
+		ret = -EBUSY;
+		goto out;
+	}
+	if (vdec->dyn_hdr_expected_write_size &&
+	    (vdec->dyn_hdr_expected_write_size != count ||
+	     READ_ONCE(vdec->hdr_session_epoch) != vdec->dyn_hdr_epoch)) {
+		vdec_clear_dyn_hdr(vdec);
+		ret = -EINVAL;
+		goto out;
+	}
+	ret = vdec_input_add_frame(&vdec->input, buf, count);
+	if (ret != -EAGAIN)
+		vdec_clear_dyn_hdr(vdec);
+out:
+	mutex_unlock(&vdec->dyn_hdr_mutex);
+	return ret;
 }
 EXPORT_SYMBOL(vdec_write_vframe);
 
@@ -2254,6 +2300,10 @@ int vdec_destroy(struct vdec_s *vdec)
 {
 	//trace_vdec_destroy(vdec);/*DEBUG_TMP*/
 
+	if (!vdec->master)
+		amdv_hdr_session_reset(vdec->hdr_session_cookie, 0);
+	vdec_clear_dyn_hdr(vdec);
+
 	if (vdec->master) {
 		if (vdec->master->slave == vdec)
 			vdec->master->slave = NULL;
@@ -3111,6 +3161,23 @@ void vdec_release(struct vdec_s *vdec)
 }
 EXPORT_SYMBOL(vdec_release);
 
+static void vdec_hdr_new_epoch(struct vdec_s *vdec)
+{
+	u32 epoch = vdec->hdr_session_epoch + 1;
+
+	if (!epoch)
+		epoch = 1;
+	vdec_clear_dyn_hdr(vdec);
+	WRITE_ONCE(vdec->hdr_session_epoch, epoch);
+	if (vdec->slave) {
+		mutex_lock(&vdec->slave->dyn_hdr_mutex);
+		vdec_clear_dyn_hdr(vdec->slave);
+		WRITE_ONCE(vdec->slave->hdr_session_epoch, epoch);
+		mutex_unlock(&vdec->slave->dyn_hdr_mutex);
+	}
+	amdv_hdr_session_reset(vdec->hdr_session_cookie, epoch);
+}
+
 /* For dual running decoders, vdec_reset is only called with master vdec.
  */
 int vdec_reset(struct vdec_s *vdec)
@@ -3122,6 +3189,9 @@ int vdec_reset(struct vdec_s *vdec)
 			__func__, (ulong)vdec);
 		return -EBUSY;
 	}
+
+	mutex_lock(&vdec->dyn_hdr_mutex);
+	vdec_hdr_new_epoch(vdec);
 
 	if (vdec->vframe_provider.name)
 		vf_unreg_provider(&vdec->vframe_provider);
@@ -3135,7 +3205,6 @@ int vdec_reset(struct vdec_s *vdec)
 			vdec->slave->reset(vdec->slave);
 	}
 	vdec->mc_loaded = 0;/*clear for reload firmware*/
-	vdec->hdr10p_data_valid = false;
 	vdec_input_release(&vdec->input);
 
 	vdec_input_init(&vdec->input, vdec);
@@ -3154,6 +3223,7 @@ int vdec_reset(struct vdec_s *vdec)
 		vdec->slave->mc_loaded = 0;/*clear for reload firmware*/
 	}
 
+	mutex_unlock(&vdec->dyn_hdr_mutex);
 	vdec_connect(vdec);
 
 	return 0;
@@ -3169,6 +3239,9 @@ int vdec_v4l2_reset(struct vdec_s *vdec, int flag)
 			__func__, (ulong)vdec, flag);
 		return -EBUSY;
 	}
+	mutex_lock(&vdec->dyn_hdr_mutex);
+	vdec_hdr_new_epoch(vdec);
+
 	if (flag != 2) {
 		if (vdec->vframe_provider.name)
 			vf_unreg_provider(&vdec->vframe_provider);
@@ -3208,6 +3281,8 @@ int vdec_v4l2_reset(struct vdec_s *vdec, int flag)
 		}
 	}
 
+
+	mutex_unlock(&vdec->dyn_hdr_mutex);
 	vdec_connect(vdec);
 
 	vdec_frame_check_init(vdec);
@@ -6135,6 +6210,11 @@ void vdec_vframe_ready(struct vdec_s *vdec, struct vframe_s *vf) {
 		vf->flag |= VFRAME_FLAG_VIDEO_SECURE;
 	} else {
 		vf->flag &= ~VFRAME_FLAG_VIDEO_SECURE;
+	}
+	if (vdec) {
+		vf->hdr_session_cookie = vdec->hdr_session_cookie;
+		vf->hdr_session_epoch = READ_ONCE(vdec->hdr_session_epoch);
+		vf->hdr_frame_id = (u64)atomic64_inc_return(&vdec_next_hdr_frame_id);
 	}
 }
 EXPORT_SYMBOL(vdec_vframe_ready);

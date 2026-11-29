@@ -42,6 +42,7 @@
 #include "../utils/decoder_mmu_box.h"
 #include "../utils/decoder_bmmu_box.h"
 #include <linux/crc32.h>
+#include <asm/unaligned.h>
 
 #define MEM_NAME "codec_av1"
 /* #include <mach/am_regs.h> */
@@ -53,8 +54,10 @@
 #endif
 
 #include <linux/amlogic/media/video_sink/video.h>
+#include <linux/amlogic/media/vfm/av1_aux.h>
 #include <linux/amlogic/media/codec_mm/configs.h>
 #include "../utils/config_parser.h"
+#include "../utils/hdr_static_config.h"
 #include "../utils/firmware.h"
 #include "../../../common/chips/decoder_cpu_ver_info.h"
 #include "../../../amvdec_ports/vdec_drv_base.h"
@@ -672,7 +675,17 @@ struct vav1_l1_item {
 	bool analyze;
 };
 
-#define VAV1_L1_BACKLOG_SKIP_THRESH 4
+#define VAV1_L1_BACKLOG_THRESH 4
+
+struct vav1_aux {
+	u8 *data;
+	u32 size;
+};
+
+struct vav1_dynamic_metadata {
+	struct av1_aux_record dovi;
+	struct av1_aux_record hdr10plus;
+};
 
 struct AV1HW_s {
 	AV1Decoder *pbi;
@@ -749,13 +762,16 @@ struct AV1HW_s {
 #endif
 	u32 fgs_valid;
 
-	u8 aux_data_dirty;
+	u32 aux_initial_size;
 	u32 prefix_aux_size;
 	u32 suffix_aux_size;
 	void *aux_addr;
 	dma_addr_t aux_phy_addr;
-	char *dv_data_buf;
-	int dv_data_size;
+	struct vav1_aux pending_dovi;
+	struct vav1_aux pending_hdr10plus;
+	struct vav1_aux presentation_aux;
+	const struct PIC_BUFFER_CONFIG_s *presentation_pic;
+	u32 presentation_signal;
 #if (defined DEBUG_UCODE_LOG) || (defined DEBUG_CMD)
 	void *ucode_log_addr;
 	dma_addr_t ucode_log_phy_addr;
@@ -796,6 +812,9 @@ struct AV1HW_s {
 	u64 l1_frame_seq;
 	int orig_double_write_mode;
 	struct vframe_s vfpool[VF_POOL_SIZE];
+	struct vav1_aux vf_aux[VF_POOL_SIZE];
+	DECLARE_BITMAP(vf_held, VF_POOL_SIZE);
+	DECLARE_BITMAP(vf_retired, VF_POOL_SIZE);
 	u32 vf_pre_count;
 	u32 vf_get_count;
 	u32 vf_put_count;
@@ -882,6 +901,8 @@ struct AV1HW_s {
 	int dw_mmu_enable;
 #endif
 	struct vframe_master_display_colour_s vf_dp;
+	struct vframe_master_display_colour_s container_mdcv;
+	u32 container_signal;
 	struct firmware_s *fw;
 	int max_pic_w;
 	int max_pic_h;
@@ -921,7 +942,6 @@ struct AV1HW_s {
 	unsigned *rdma_adr;
 	struct trace_decoder_name trace;
 	bool discard_dv_data;
-	bool hdr10p_reported;
 
 #ifdef OW_TRIPLE_WRITE
 	int triple_write_mode;
@@ -1714,13 +1734,18 @@ static int get_free_fb(AV1_COMMON *cm) {
 	return i;
 }
 
+static void release_aux_data(struct PIC_BUFFER_CONFIG_s *pic);
+
 int get_free_frame_buffer(struct AV1_Common_s *cm)
 {
 	struct AV1HW_s *hw = container_of(cm, struct AV1HW_s, common);
+	int index;
 
 	put_un_used_mv_bufs(hw);
-
-	return hw->is_used_v4l ? v4l_get_free_fb(hw) : get_free_fb(cm);
+	index = hw->is_used_v4l ? v4l_get_free_fb(hw) : get_free_fb(cm);
+	if (index != INVALID_IDX)
+		release_aux_data(&cm->buffer_pool->frame_bufs[index].buf);
+	return index;
 }
 
 static int get_free_buf_count(struct AV1HW_s *hw)
@@ -2359,296 +2384,112 @@ static struct BuffInfo_s  aom_workbuff_spec[WORK_BUF_SPEC_NUM] = {
 /*
 * AUX DATA Process
 */
-static u32 init_aux_size;
-static int aux_data_is_avaible(struct AV1HW_s *hw)
-{
-	u32 reg_val;
-
-	reg_val = READ_VREG(HEVC_AUX_DATA_SIZE);
-	if (reg_val != 0 && reg_val != init_aux_size)
-		return 1;
-	else
-		return 0;
-}
-
 static void config_aux_buf(struct AV1HW_s *hw)
 {
 	WRITE_VREG(HEVC_AUX_ADR, hw->aux_phy_addr);
-	init_aux_size = ((hw->prefix_aux_size >> 4) << 16) |
+	hw->aux_initial_size = ((hw->prefix_aux_size >> 4) << 16) |
 		(hw->suffix_aux_size >> 4);
-	WRITE_VREG(HEVC_AUX_DATA_SIZE, init_aux_size);
+	WRITE_VREG(HEVC_AUX_DATA_SIZE, hw->aux_initial_size);
 }
 
-/*
-* dv_meta_flag: 1, dolby meta (T35) only; 2, not include dolby meta (T35)
-*/
-static void set_aux_data(struct AV1HW_s *hw,
-	    char **aux_data_buf, int *aux_data_size,
-	unsigned char suffix_flag,
-	unsigned char dv_meta_flag)
+static u32 vav1_aux_prefix_bytes(u32 reg, u32 initial, u32 capacity)
 {
-	int i;
-	unsigned short *aux_adr;
-	unsigned int size_reg_val =
-		READ_VREG(HEVC_AUX_DATA_SIZE);
-	unsigned int aux_count = 0;
-	int aux_size = 0;
-	if (0 == aux_data_is_avaible(hw))
+	u32 bytes = (reg >> 16) << 4;
+
+	return reg != initial && bytes <= capacity ? bytes : 0;
+}
+
+static u32 vav1_pack_aux(const u16 *words, u32 count, u8 *out)
+{
+	u32 total = 0, size = 0, padding = 0;
+	u8 tag = 0;
+	u32 i, j;
+
+	for (i = 0; i <= (count & ~3U); i += 4) {
+		u8 next = i + 4 <= count ? words[i + 3] >> 8 : 0xff;
+
+		if (i + 4 > count || (next && next != 0xff)) {
+			if (size) {
+				if (out) {
+					put_unaligned_be32(size, out + total);
+					put_unaligned_be32(((u32)tag << 24) | padding,
+							   out + total + 4);
+				}
+				total += AV1_AUX_HEADER_SIZE + size;
+			}
+			tag = next;
+			size = 0;
+			padding = 0;
+		}
+		if (tag != 0x11 && tag != 0x12 && tag != 0x14)
+			continue;
+		for (j = 0; j < 4; j++) {
+			u16 word = words[i + 3 - j];
+
+			if (out)
+				out[total + AV1_AUX_HEADER_SIZE + size] = word;
+			size++;
+			if ((word >> 8) == 0xff)
+				padding++;
+		}
+	}
+	return total;
+}
+
+static void set_aux_data(const u16 *words, u32 count, char **data, int *size)
+{
+	u32 packed = vav1_pack_aux(words, count, NULL);
+	u8 *buf;
+
+	if (!packed)
 		return;
-
-	if (hw->aux_data_dirty ||
-		hw->m_ins_flag == 0) {
-
-		hw->aux_data_dirty = 0;
-	}
-
-	if (suffix_flag) {
-		aux_adr = (unsigned short *)
-			(hw->aux_addr +
-			hw->prefix_aux_size);
-		aux_count =
-		((size_reg_val & 0xffff) << 4)
-			>> 1;
-		aux_size =
-			hw->suffix_aux_size;
-	} else {
-		aux_adr =
-		(unsigned short *)hw->aux_addr;
-		aux_count =
-		((size_reg_val >> 16) << 4)
-			>> 1;
-		aux_size =
-			hw->prefix_aux_size;
-	}
-	if (debug & AV1_DEBUG_BUFMGR_MORE) {
-		av1_print(hw, 0,
-			"%s:old size %d count %d,suf %d dv_flag %d\r\n",
-			__func__, *aux_data_size,
-			aux_count, suffix_flag, dv_meta_flag);
-	}
-	if (aux_size > 0 && aux_count > 0) {
-		int heads_size = 0;
-		int new_size;
-		char *new_buf;
-
-		for (i = 0; i < aux_count; i++) {
-			unsigned char tag = aux_adr[i] >> 8;
-			if (tag != 0 && tag != 0xff) {
-				if (dv_meta_flag == 0)
-					heads_size += 8;
-				else if (dv_meta_flag == 1 && tag == 0x14)
-					heads_size += 8;
-				else if (dv_meta_flag == 2 && tag != 0x14)
-					heads_size += 8;
-			}
-		}
-		new_size = *aux_data_size + aux_count + heads_size;
-		new_buf = vmalloc(new_size);
-		if (new_buf) {
-			unsigned char valid_tag = 0;
-			unsigned char *h =
-				new_buf +
-				*aux_data_size;
-			unsigned char *p = h + 8;
-			int len = 0;
-			int padding_len = 0;
-			if (*aux_data_buf) {
-				memcpy(new_buf, *aux_data_buf,  *aux_data_size);
-				vfree(*aux_data_buf);
-			}
-			*aux_data_buf = new_buf;
-			for (i = 0; i < aux_count; i += 4) {
-				int ii;
-				unsigned char tag = aux_adr[i + 3] >> 8;
-				if (tag != 0 && tag != 0xff) {
-					if (dv_meta_flag == 0)
-						valid_tag = 1;
-					else if (dv_meta_flag == 1
-						&& tag == 0x14)
-						valid_tag = 1;
-					else if (dv_meta_flag == 2
-						&& tag != 0x14)
-						valid_tag = 1;
-					else
-						valid_tag = 0;
-					if (valid_tag && len > 0) {
-						*aux_data_size +=
-						(len + 8);
-						h[0] = (len >> 24)
-						& 0xff;
-						h[1] = (len >> 16)
-						& 0xff;
-						h[2] = (len >> 8)
-						& 0xff;
-						h[3] = (len >> 0)
-						& 0xff;
-						h[6] =
-						(padding_len >> 8)
-						& 0xff;
-						h[7] = (padding_len)
-						& 0xff;
-						h += (len + 8);
-						p += 8;
-						len = 0;
-						padding_len = 0;
-					}
-					if (valid_tag) {
-						h[4] = tag;
-						h[5] = 0;
-						h[6] = 0;
-						h[7] = 0;
-					}
-				}
-				if (valid_tag) {
-					for (ii = 0; ii < 4; ii++) {
-						unsigned short aa =
-							aux_adr[i + 3
-							- ii];
-						*p = aa & 0xff;
-						p++;
-						len++;
-						if ((aa >> 8) == 0xff)
-							padding_len++;
-					}
-				}
-			}
-			if (len > 0) {
-				*aux_data_size += (len + 8);
-				h[0] = (len >> 24) & 0xff;
-				h[1] = (len >> 16) & 0xff;
-				h[2] = (len >> 8) & 0xff;
-				h[3] = (len >> 0) & 0xff;
-				h[6] = (padding_len >> 8) & 0xff;
-				h[7] = (padding_len) & 0xff;
-			}
-			if (debug & AV1_DEBUG_BUFMGR_MORE) {
-				av1_print(hw, 0,
-					"aux: (size %d) suffix_flag %d\n",
-					*aux_data_size, suffix_flag);
-				for (i = 0; i < *aux_data_size; i++) {
-					av1_print_cont(hw, 0,
-						"%02x ", (*aux_data_buf)[i]);
-					if (((i + 1) & 0xf) == 0)
-						av1_print_cont(hw, 0, "\n");
-				}
-				av1_print_cont(hw, 0, "\n");
-			}
-
-		} else {
-			av1_print(hw, 0, "new buf alloc failed\n");
-			if (*aux_data_buf)
-				vfree(*aux_data_buf);
-			*aux_data_buf = NULL;
-			*aux_data_size = 0;
-		}
-	}
-
-}
-
-static void set_dv_data(struct AV1HW_s *hw)
-{
-	set_aux_data(hw, &hw->dv_data_buf,
-		&hw->dv_data_size, 0, 1);
-
-}
-
-static void set_pic_aux_data(struct AV1HW_s *hw,
-	struct PIC_BUFFER_CONFIG_s *pic, unsigned char suffix_flag,
-	unsigned char dv_meta_flag)
-{
-	if (pic == NULL)
+	buf = vmalloc(packed);
+	if (!buf)
 		return;
-	set_aux_data(hw, &pic->aux_data_buf,
-		&pic->aux_data_size, suffix_flag, dv_meta_flag);
+	vav1_pack_aux(words, count, buf);
+	vfree(*data);
+	*data = (char *)buf;
+	*size = packed;
 }
 
-static void copy_dv_data(struct AV1HW_s *hw,
-	struct PIC_BUFFER_CONFIG_s *pic)
+static void release_aux_data(struct PIC_BUFFER_CONFIG_s *pic)
 {
-	char *new_buf;
-	int new_size;
-	new_size = pic->aux_data_size + hw->dv_data_size;
-	new_buf = vmalloc(new_size);
-	if (new_buf) {
-		if (debug & AV1_DEBUG_BUFMGR_MORE) {
-			av1_print(hw, 0,
-				"%s: (size %d) pic index %d\n",
-				__func__,
-				hw->dv_data_size, pic->index);
-		}
-		if (pic->aux_data_buf) {
-			memcpy(new_buf, pic->aux_data_buf,  pic->aux_data_size);
-			vfree(pic->aux_data_buf);
-		}
-		memcpy(new_buf + pic->aux_data_size, hw->dv_data_buf, hw->dv_data_size);
-		pic->aux_data_size += hw->dv_data_size;
-		pic->aux_data_buf = new_buf;
-		vfree(hw->dv_data_buf);
-		hw->dv_data_buf = NULL;
-		hw->dv_data_size = 0;
-	}
-
-}
-
-static void release_aux_data(struct AV1HW_s *hw,
-	struct PIC_BUFFER_CONFIG_s *pic)
-{
-	if (pic->aux_data_buf)
-		vfree(pic->aux_data_buf);
+	vfree(pic->aux_data_buf);
 	pic->aux_data_buf = NULL;
 	pic->aux_data_size = 0;
 }
 
-static void dump_aux_buf(struct AV1HW_s *hw)
+static void vav1_clear_aux(struct vav1_aux *aux)
 {
-	int i;
-	unsigned short *aux_adr =
-		(unsigned short *)
-		hw->aux_addr;
-	unsigned int aux_size =
-		(READ_VREG(HEVC_AUX_DATA_SIZE)
-		>> 16) << 4;
+	kfree(aux->data);
+	aux->data = NULL;
+	aux->size = 0;
+}
 
-	if (hw->prefix_aux_size > 0) {
-		av1_print(hw, 0,
-			"prefix aux: (size %d)\n",
-			aux_size);
-		for (i = 0; i <
-		(aux_size >> 1); i++) {
-			av1_print_cont(hw, 0,
-				"%04x ",
-				*(aux_adr + i));
-			if (((i + 1) & 0xf)
-				== 0)
-				av1_print_cont(hw,
-				0, "\n");
-		}
-	}
-	if (hw->suffix_aux_size > 0) {
-		aux_adr = (unsigned short *)
-			(hw->aux_addr +
-			hw->prefix_aux_size);
-		aux_size =
-		(READ_VREG(HEVC_AUX_DATA_SIZE) & 0xffff)
-			<< 4;
-		av1_print(hw, 0,
-			"suffix aux: (size %d)\n",
-			aux_size);
-		for (i = 0; i <
-		(aux_size >> 1); i++) {
-			av1_print_cont(hw, 0,
-				"%04x ", *(aux_adr + i));
-			if (((i + 1) & 0xf) == 0)
-				av1_print_cont(hw, 0, "\n");
-		}
+static void vav1_clear_presentation(struct AV1HW_s *hw)
+{
+	vav1_clear_aux(&hw->presentation_aux);
+	hw->presentation_pic = NULL;
+}
+
+static void vav1_clear_pending_aux(struct AV1HW_s *hw)
+{
+	vav1_clear_aux(&hw->pending_dovi);
+	vav1_clear_aux(&hw->pending_hdr10plus);
+}
+
+static void dump_aux_buf(struct AV1HW_s *hw, const u16 *words, u32 bytes)
+{
+	u32 i;
+
+	av1_print(hw, 0, "prefix aux: (size %u)\n", bytes);
+	for (i = 0; i < bytes / sizeof(*words); i++) {
+		av1_print_cont(hw, 0, "%04x ", words[i]);
+		if ((i & 0xf) == 0xf)
+			av1_print_cont(hw, 0, "\n");
 	}
 }
 
-/*
-*
-*/
-
-/*Losless compression body buffer size 4K per 64x32 (jt)*/
 static int compute_losless_comp_body_size(int width, int height,
 				uint8_t is_bit_depth_10)
 {
@@ -3578,7 +3419,7 @@ void av1_release_bufs(struct AV1HW_s *hw)
 			frame_bufs[i].ref_count == 0 &&
 			frame_bufs[i].buf.index >= 0) {
 			if (frame_bufs[i].buf.aux_data_buf)
-				release_aux_data(hw, &frame_bufs[i].buf);
+				release_aux_data(&frame_bufs[i].buf);
 		}
 	}
 }
@@ -5936,8 +5777,21 @@ static void vav1_mmu_map_free(struct AV1HW_s *hw)
 }
 
 
+static void vav1_reset_metadata(struct AV1HW_s *hw)
+{
+	int i;
+
+	vav1_clear_pending_aux(hw);
+	vav1_clear_presentation(hw);
+	for (i = 0; i < FRAME_BUFFERS; i++)
+		release_aux_data(&hw->av1_buffer_pool.frame_bufs[i].buf);
+	hw->vf_dp = hw->container_mdcv;
+	hw->video_signal_type = 0;
+}
+
 static void av1_local_uninit(struct AV1HW_s *hw)
 {
+	vav1_reset_metadata(hw);
 	hw->rpm_ptr = NULL;
 	hw->lmem_ptr = NULL;
 #ifdef DUMP_FILMGRAIN
@@ -6319,206 +6173,234 @@ static void set_canvas(struct AV1HW_s *hw,
 #endif
 }
 
-#define OBU_METADATA_TYPE_HDR_CLL 1
-#define OBU_METADATA_TYPE_HDR_MDCV 2
-#define OBU_METADATA_TYPE_ITUT_T35 4
-
-void parse_metadata(struct AV1HW_s *hw, struct vframe_s *vf, struct PIC_BUFFER_CONFIG_s *pic)
+static bool vav1_parse_hdr_mdcv(struct vframe_master_display_colour_s *mdc,
+			       const u8 *payload, u32 size)
 {
-	int i, j, count;
-	char *p_sei;
-	struct vframe_master_display_colour_s *vf_dp
-		= &hw->vf_dp;
+	u64 max_lum, min_lum;
+	int i, j;
 
-	if (pic->aux_data_buf && pic->aux_data_size) {
-		u32 size = 0, type = 0;
-		char *p = pic->aux_data_buf;
-		char *q = pic->aux_data_buf;
-		bool dv_present = false;
+	if (size < 24)
+		return false;
 
-		while (q + 8 < pic->aux_data_buf + pic->aux_data_size) {
-			u32 qsize = 0, qtype = 0;
-			char qmeta;
+	/* Convert AV1 RGB and fixed-point values to the vframe SEI format. */
+	for (i = 0; i < 3; i++) {
+		for (j = 0; j < 2; j++) {
+			u32 xy = get_unaligned_be16(payload);
 
-			qsize = *q++;
-			qsize = (qsize << 8) | *q++;
-			qsize = (qsize << 8) | *q++;
-			qsize = (qsize << 8) | *q++;
-			qtype = *q++;
-			qtype = (qtype << 8) | *q++;
-			qtype = (qtype << 8) | *q++;
-			qtype = (qtype << 8) | *q++;
-			if (q + qsize > pic->aux_data_buf + pic->aux_data_size)
-				break;
-			qmeta = ((qtype >> 24) & 0xff) - 0x10;
-			if (qmeta == OBU_METADATA_TYPE_ITUT_T35 &&
-				q + 6 < pic->aux_data_buf + pic->aux_data_size &&
-				q[0] == 0xB5 && q[1] == 0x00 && q[2] == 0x3B &&
-				q[3] == 0x00 && q[4] == 0x00 && q[5] == 0x08 && q[6] == 0x00) {
-				dv_present = true;
-				break;
-			}
-			q += qsize;
+			mdc->primaries[(i + 2) % 3][j] = (xy * 50000U + 32768) >> 16;
+			payload += 2;
 		}
+	}
+	for (i = 0; i < 2; i++) {
+		u32 xy = get_unaligned_be16(payload);
 
-		/* parser metadata */
-		while (p + 8 < pic->aux_data_buf + pic->aux_data_size) {
-			size = *p++;
-			size = (size << 8) | *p++;
-			size = (size << 8) | *p++;
-			size = (size << 8) | *p++;
-			type = *p++;
-			type = (type << 8) | *p++;
-			type = (type << 8) | *p++;
-			type = (type << 8) | *p++;
-			if (p + size <= pic->aux_data_buf + pic->aux_data_size) {
-				char metadata_type = ((type >> 24) & 0xff) - 0x10;
-				av1_print(hw, AV1_DEBUG_SEI_DETAIL, "metadata_type:%d, size:%d\n",
-					metadata_type, size);
-				switch (metadata_type) {
-				case OBU_METADATA_TYPE_ITUT_T35:
-					vf->discard_dv_data = hw->discard_dv_data;
-					if ((p + 5 < pic->aux_data_buf + pic->aux_data_size) &&
-						p[0] == 0xB5 && p[1] == 0x00 && p[2] == 0x3C &&
-						p[3] == 0x00 && p[4] == 0x01 && p[5] == 0x04) {
-						u32 data;
-						if (!hw->hdr10p_reported) {
-							hw->hdr10p_reported = true;
-							av1_print(hw, 0, "hdr10p metadata detected, size %d\n", size);
-						}
-						if (!dv_present) {
-							data = hw->video_signal_type;
-							data = data & 0xFFFF00FF;
-							data = data | (0x30<<8);
-							hw->video_signal_type = data;
-						}
-						if ((size > 0) && (size <= HDR10P_BUF_SIZE) &&
-							(pic->hdr10p_data_buf != NULL)) {
-							memcpy(pic->hdr10p_data_buf, p, size);
-							pic->hdr10p_data_size = size;
-							count = 0;
-							for (i = pic->hdr10p_data_size - 1; i >= 0; i--) {
-								count++;
-								if (pic->hdr10p_data_buf[i] == 0x80) //termination character
-									break;
-							}
-							pic->hdr10p_data_size -= count;
-							if (debug & AV1_DEBUG_SEI_DETAIL) {
-								av1_print(hw, 0,
-									"hdr10p data: (size %d)\n", pic->hdr10p_data_size);
-								for (i = 0; i < pic->hdr10p_data_size; i++) {
-									av1_print_cont(hw, 0,
-										"%02x ", pic->hdr10p_data_buf[i]);
-									if (((i + 1) & 0xf) == 0)
-										av1_print_cont(hw, 0, "\n");
-								}
-								av1_print_cont(hw, 0, "\n");
-							}
-						} else {
-							av1_print(hw, AV1_DEBUG_SEI_DETAIL,
-								"hdr10p data size(%d)\n", size);
-							pic->hdr10p_data_size = 0;
-						}
-					} else if ((p + 6 < pic->aux_data_buf + pic->aux_data_size) &&
-						!vf->discard_dv_data &&
-						p[0] == 0xB5 && p[1] == 0x00 && p[2] == 0x3B &&
-						p[3] == 0x00 && p[4] == 0x00 && p[5] == 0x08 && p[6] == 0x00) {
-						if ((size > 0) && (size <= pic->aux_data_size + 8)) {
-							pic->aux_data_buf[0] = (size >> 24) & 0xff;
-							pic->aux_data_buf[1] = (size >> 16) & 0xff;
-							pic->aux_data_buf[2] = (size >>  8) & 0xff;
-							pic->aux_data_buf[3] = (size >>  0) & 0xff;
-							// AVI_SEI
-							pic->aux_data_buf[4] = 0x14;
-							pic->aux_data_buf[5] = 0x00;
-							pic->aux_data_buf[6] = 0x00;
-							pic->aux_data_buf[7] = 0x00;
+		mdc->white_point[i] = (xy * 50000U + 32768) >> 16;
+		payload += 2;
+	}
+	max_lum = ((u64)get_unaligned_be32(payload) * 10000 + 128) >> 8;
+	min_lum = ((u64)get_unaligned_be32(payload + 4) * 10000 + 8192) >> 14;
+	mdc->luminance[0] = min_t(u64, max_lum, U32_MAX);
+	mdc->luminance[1] = min_t(u64, min_lum, U32_MAX);
+	mdc->present_flag = 1;
 
-							memcpy(pic->aux_data_buf + 8, p, size);
-							pic->aux_data_size = size + 8;
-							if (debug & AV1_DEBUG_SEI_DETAIL) {
-								av1_print(hw, 0,
-									"dv data: (size %d)\n", pic->aux_data_size);
-								for (i = 0; i < pic->aux_data_size; i++) {
-									av1_print_cont(hw, 0,
-										"%02x ", pic->aux_data_buf[i]);
-									if (((i + 1) & 0xf) == 0)
-										av1_print_cont(hw, 0, "\n");
-								}
-								av1_print_cont(hw, 0, "\n");
-							}
-						}
-					}
-					break;
-				case OBU_METADATA_TYPE_HDR_CLL:
-					p_sei = p;
-					/* content_light_level */
-					vf_dp->content_light_level.max_content
-						= (*p_sei << 8) | *(p_sei + 1);
-					p_sei += 2;
-					vf_dp->content_light_level.max_pic_average
-						= (*p_sei << 8) | *(p_sei + 1);
-					p_sei += 2;
-					vf_dp->content_light_level.present_flag = 1;
+	return true;
+}
 
-					av1_print(hw, AV1_DEBUG_SEI_DETAIL,
-						"\tmax cll = %04x, max_pa_cll = %04x\n",
-						vf_dp->content_light_level.max_content,
-						vf_dp->content_light_level.max_pic_average);
-					break;
-				case OBU_METADATA_TYPE_HDR_MDCV:
-					p_sei = p;
-					/* master_display_colour */
-					for (i = 0; i < 3; i++) {
-						for (j = 0; j < 2; j++) {
-							vf_dp->primaries[i][j]
-								= (*p_sei << 8)
-								| *(p_sei + 1);
-							p_sei += 2;
-						}
-					}
-					av1_print(hw, AV1_DEBUG_SEI_DETAIL,
-						"\tprimaries0 = (%04x, %04x), primaries1 = (%04x, %04x) primaries2 = (%04x, %04x)\n",
-						vf_dp->primaries[0][0], vf_dp->primaries[0][1], vf_dp->primaries[1][0], vf_dp->primaries[1][1],
-						vf_dp->primaries[2][0], vf_dp->primaries[2][1]);
+static void parse_metadata(struct AV1HW_s *hw, const u8 *data, u32 size,
+			   struct vframe_master_display_colour_s *mdc,
+			   struct vav1_dynamic_metadata *dynamic)
+{
+	struct av1_aux_record record;
 
-					for (i = 0; i < 2; i++) {
-						vf_dp->white_point[i]
-							= (*p_sei << 8)
-							| *(p_sei + 1);
-						p_sei += 2;
-					}
-					for (i = 0; i < 2; i++) {
-						vf_dp->luminance[i]
-							= (*p_sei << 24)
-							| (*(p_sei + 1) << 16)
-							| (*(p_sei + 2) << 8)
-							| *(p_sei + 3);
-						p_sei += 4;
-					}
-					vf_dp->present_flag = 1;
-					av1_print(hw, AV1_DEBUG_SEI_DETAIL,
-						"\twhite_point = (%04x, %04x), luminance_max = %04x luminance_min = %04x\n",
-						vf_dp->white_point[0], vf_dp->white_point[1], vf_dp->luminance[0], vf_dp->luminance[1]);
-					break;
-				default:
-					break;
-				}
-			}
-			p += size;
+	while (av1_aux_next(&data, &size, &record)) {
+		const u8 *p = record.payload;
+		u32 payload_size = av1_aux_payload_size(&record);
+
+		if (mdc)
+			av1_print(hw, AV1_DEBUG_SEI_DETAIL, "metadata_type:%u, size:%u\n",
+				  (record.type >> 24) - 0x10, payload_size);
+		switch (record.type & AV1_AUX_TAG_MASK) {
+		case AV1_AUX_CLL:
+			if (!mdc || payload_size < 4)
+				break;
+			mdc->content_light_level.max_content = get_unaligned_be16(p);
+			mdc->content_light_level.max_pic_average = get_unaligned_be16(p + 2);
+			mdc->content_light_level.present_flag = 1;
+			av1_print(hw, AV1_DEBUG_SEI_DETAIL, "CLL: %u/%u\n",
+				  mdc->content_light_level.max_content,
+				  mdc->content_light_level.max_pic_average);
+			break;
+		case AV1_AUX_MDCV:
+			if (!mdc || !vav1_parse_hdr_mdcv(mdc, p, payload_size))
+				break;
+			av1_print(hw, AV1_DEBUG_SEI_DETAIL,
+				  "MDCV GBR: (%u,%u) (%u,%u) (%u,%u), WP: (%u,%u), luminance: %u/%u\n",
+				  mdc->primaries[0][0], mdc->primaries[0][1],
+				  mdc->primaries[1][0], mdc->primaries[1][1],
+				  mdc->primaries[2][0], mdc->primaries[2][1],
+				  mdc->white_point[0], mdc->white_point[1],
+				  mdc->luminance[0], mdc->luminance[1]);
+			break;
+		case AV1_AUX_T35:
+			if (av1_aux_dovi_rpu_size(&record))
+				dynamic->dovi = record;
+			else if (av1_aux_is_hdr10plus(&record))
+				dynamic->hdr10plus = record;
+			break;
 		}
 	}
 }
 
+static void vav1_copy_aux_record(struct vav1_aux *aux,
+				 const struct av1_aux_record *record)
+{
+	u8 *data;
+	u32 size;
+
+	if (!record->data)
+		return;
+	size = AV1_AUX_HEADER_SIZE + record->size;
+	data = kmemdup(record->data, size, GFP_KERNEL);
+	if (!data)
+		return;
+	kfree(aux->data);
+	aux->data = data;
+	aux->size = size;
+}
+
+static void vav1_collect_prefix_aux(struct AV1HW_s *hw,
+				   struct PIC_BUFFER_CONFIG_s *pic,
+				   bool show_existing, bool show_frame)
+{
+	struct vav1_dynamic_metadata dynamic = { 0 };
+	const u16 *words = (const u16 *)hw->aux_addr;
+	u32 reg = READ_VREG(HEVC_AUX_DATA_SIZE);
+	u32 bytes = vav1_aux_prefix_bytes(reg, hw->aux_initial_size,
+					 hw->prefix_aux_size);
+	char *data = NULL;
+	int size = 0;
+
+	vav1_clear_presentation(hw);
+	if (words) {
+		/* The firmware publishes the DMA length at the header interrupt. */
+		dma_rmb();
+		if (debug & AV1_DEBUG_BUFMGR_MORE)
+			dump_aux_buf(hw, words, bytes);
+		set_aux_data(words, bytes / sizeof(*words), &data, &size);
+	}
+	if (show_existing)
+		parse_metadata(hw, (const u8 *)pic->aux_data_buf,
+			       pic->aux_data_size, NULL, &dynamic);
+	parse_metadata(hw, (const u8 *)data, size, &hw->vf_dp, &dynamic);
+
+	if (!show_existing) {
+		release_aux_data(pic);
+		pic->aux_data_buf = data;
+		pic->aux_data_size = size;
+	}
+
+	if (show_frame || show_existing) {
+		/* Current header and reference records take precedence over carry. */
+		if (!dynamic.dovi.data)
+			parse_metadata(hw, hw->pending_dovi.data, hw->pending_dovi.size,
+				       NULL, &dynamic);
+		if (!dynamic.hdr10plus.data)
+			parse_metadata(hw, hw->pending_hdr10plus.data,
+				       hw->pending_hdr10plus.size, NULL, &dynamic);
+		if (dynamic.dovi.data && !hw->discard_dv_data)
+			vav1_copy_aux_record(&hw->presentation_aux, &dynamic.dovi);
+		else if (((hw->video_signal_type >> 8) & 0xff) == 16)
+			vav1_copy_aux_record(&hw->presentation_aux, &dynamic.hdr10plus);
+		hw->presentation_pic = pic;
+		hw->presentation_signal = hw->video_signal_type;
+		vav1_clear_pending_aux(hw);
+	} else {
+		vav1_copy_aux_record(&hw->pending_dovi, &dynamic.dovi);
+		vav1_copy_aux_record(&hw->pending_hdr10plus, &dynamic.hdr10plus);
+	}
+
+	if (show_existing)
+		vfree(data);
+}
+
+static void vav1_clear_vf_aux(struct AV1HW_s *hw, struct vframe_s *vf)
+{
+	unsigned int slot = vf - hw->vfpool;
+
+	vframe_detach_av1_aux(vf);
+	clear_bit(slot, hw->vf_held);
+	clear_bit(slot, hw->vf_retired);
+	vav1_clear_aux(&hw->vf_aux[slot]);
+	clear_vframe_src_fmt(vf);
+}
+
+static void vav1_set_vf_aux(struct AV1HW_s *hw, struct vframe_s *vf,
+			   const struct PIC_BUFFER_CONFIG_s *pic)
+{
+	struct vav1_aux *aux = &hw->vf_aux[vf - hw->vfpool];
+	struct av1_aux_record record;
+	const u8 *data;
+	u32 size;
+	unsigned long flags;
+
+	vf->discard_dv_data = hw->discard_dv_data;
+	if (hw->presentation_pic != pic)
+		return;
+	vf->signal_type = hw->presentation_signal;
+	if (!hw->presentation_aux.data)
+		return;
+	spin_lock_irqsave(&hw->newframe_q_lock, flags);
+	*aux = hw->presentation_aux;
+	spin_unlock_irqrestore(&hw->newframe_q_lock, flags);
+	hw->presentation_aux.data = NULL;
+	hw->presentation_aux.size = 0;
+	hw->presentation_pic = NULL;
+
+	data = aux->data;
+	size = aux->size;
+	if (av1_aux_next(&data, &size, &record) && av1_aux_is_hdr10plus(&record)) {
+		size = av1_aux_payload_size(&record);
+		if (record.payload[size - 1] == 0x80)
+			size--;
+		vf->hdr10p_data_buf = (char *)record.payload;
+		vf->hdr10p_data_size = size;
+		vf->signal_type = (vf->signal_type & ~0xff00U) | (0x30 << 8);
+	}
+	vf->flag |= VFRAME_FLAG_AV1_AUX;
+	update_vframe_src_fmt(vf, aux->data, aux->size, false, hw->provider_name, NULL);
+}
+
+static u32 vav1_sequence_signal(u32 signal, u32 container_signal)
+{
+	if (!(signal & BIT(24)) && container_signal)
+		return (signal & 0xff000000) | BIT(24) | BIT(29) | container_signal;
+	return signal;
+}
+
+static void vav1_parse_hdr_config(const char *config,
+				struct vframe_master_display_colour_s *seed,
+				u32 *signal)
+{
+	int transfer, primaries, matrix;
+
+	*signal = 0;
+	if (!vdec_parse_hdr_static_config(config, seed))
+		return;
+
+	if (!get_config_int(config, "mTransfer", &transfer) && transfer == 16 &&
+	    !get_config_int(config, "mPrimaries", &primaries) && primaries == 9 &&
+	    !get_config_int(config, "mMatrix", &matrix) && matrix == 9)
+		*signal = (primaries << 16) | (transfer << 8) | matrix;
+}
+
 static void set_frame_info(struct AV1HW_s *hw, struct vframe_s *vf, struct PIC_BUFFER_CONFIG_s *pic)
 {
-	parse_metadata(hw, vf, pic);
-
 	vf->duration = hw->frame_dur;
 	vf->duration_pulldown = 0;
 	vf->flag = 0;
 	vf->prop.master_display_colour = hw->vf_dp;
 	vf->signal_type = hw->video_signal_type;
+	vav1_set_vf_aux(hw, vf, pic);
 	if (vf->compWidth && vf->compHeight)
 		hw->frame_ar = vf->compHeight * 0x100 / vf->compWidth;
 	ar = min_t(u32, hw->frame_ar, DISP_RATIO_ASPECT_RATIO_MAX);
@@ -6526,7 +6408,8 @@ static void set_frame_info(struct AV1HW_s *hw, struct vframe_s *vf, struct PIC_B
 	vf->sar_width = 1;
 	vf->sar_height = 1;
 
-	if (hw->is_used_v4l && hw->vf_dp.present_flag) {
+	if (hw->is_used_v4l && (hw->vf_dp.present_flag ||
+				 hw->vf_dp.content_light_level.present_flag)) {
 		struct aml_vdec_hdr_infos hdr;
 		struct aml_vcodec_ctx *ctx =
 			(struct aml_vcodec_ctx *)(hw->v4l2_ctx);
@@ -6537,8 +6420,6 @@ static void set_frame_info(struct AV1HW_s *hw, struct vframe_s *vf, struct PIC_B
 		vdec_v4l_set_hdr_infos(ctx, &hdr);
 	}
 
-	vf->hdr10p_data_size = pic->hdr10p_data_size;
-	vf->hdr10p_data_buf = pic->hdr10p_data_buf;
 
 	vf->sidebind_type = hw->sidebind_type;
 	vf->sidebind_channel_id = hw->sidebind_channel_id;
@@ -6602,6 +6483,8 @@ static struct vframe_s *vav1_vf_get(void *op_arg)
 	spin_lock_irqsave(&hw->display_q_lock, queue_flags);
 	got = kfifo_get(&hw->display_q, &vf);
 	if (got) {
+		if (vf != &hw->vframe_dummy)
+			set_bit(vf - hw->vfpool, hw->vf_held);
 		vf->next_vf_pts_valid = kfifo_peek(&hw->display_q, &next_vf) && next_vf;
 		if (vf->next_vf_pts_valid)
 			vf->next_vf_pts = next_vf->pts;
@@ -6613,21 +6496,10 @@ static struct vframe_s *vav1_vf_get(void *op_arg)
 		if (index < hw->used_buf_num ||
 			(vf->type & VIDTYPE_V4L_EOS)) {
 			hw->vf_get_count++;
-			if (debug & AOM_DEBUG_VFRAME) {
-				struct BufferPool_s *pool = hw->common.buffer_pool;
-				struct PIC_BUFFER_CONFIG_s *pic =
-					&pool->frame_bufs[index].buf;
-				unsigned long flags;
-				lock_buffer_pool(hw->common.buffer_pool, flags);
-				av1_print(hw, AOM_DEBUG_VFRAME, "%s index 0x%x type 0x%x w/h %d/%d, aux size %d, pts %d, %lld, ts: %llu\n",
-					__func__, vf->index, vf->type,
-					vf->width, vf->height,
-					pic->aux_data_size,
-					vf->pts,
-					vf->pts_us64,
-					vf->timestamp);
-				unlock_buffer_pool(hw->common.buffer_pool, flags);
-			}
+			av1_print(hw, AOM_DEBUG_VFRAME,
+				  "%s index 0x%x type 0x%x w/h %d/%d, aux size %u, pts %d, %lld, ts: %llu\n",
+				  __func__, vf->index, vf->type, vf->width, vf->height,
+				  vf->src_fmt.sei_size, vf->pts, vf->pts_us64, vf->timestamp);
 
 #ifdef DUMP_FILMGRAIN
 			if (index == fg_dump_index) {
@@ -6657,13 +6529,20 @@ static void vav1_vf_put(struct vframe_s *vf, void *op_arg)
 	unsigned long flags;
 	unsigned long nq_flags;
 	unsigned int nq_len;
+	unsigned int slot;
 
 	if ((vf == NULL) || (hw == NULL))
 		return;
 	if (vf == &hw->vframe_dummy)
 		return;
 
+	slot = vf - hw->vfpool;
+	spin_lock_irqsave(&hw->newframe_q_lock, nq_flags);
 	index = vf->index & 0xff;
+	if (test_bit(slot, hw->vf_retired)) {
+		vf->index = -1;
+		goto recycle;
+	}
 
 	if (debug & AOM_DEBUG_VFRAME) {
 		lock_buffer_pool(hw->common.buffer_pool, flags);
@@ -6697,10 +6576,11 @@ static void vav1_vf_put(struct vframe_s *vf, void *op_arg)
 		unlock_buffer_pool(hw->common.buffer_pool, flags);
 	}
 
+recycle:
+	vav1_clear_vf_aux(hw, vf);
 	vf->hdr10_l1_session = 0;
 	vf->hdr10_l1_frame_id = 0;
 
-	spin_lock_irqsave(&hw->newframe_q_lock, nq_flags);
 	kfifo_put(&hw->newframe_q, (const struct vframe_s *)vf);
 	nq_len = kfifo_len(&hw->newframe_q);
 	hw->vf_put_count++;
@@ -6709,72 +6589,62 @@ static void vav1_vf_put(struct vframe_s *vf, void *op_arg)
 
 }
 
-static int vav1_event_cb(int type, void *data, void *op_arg)
+/* A copied vframe may still refer to the bytes owned by its original slot. */
+static void vav1_get_vf_aux(struct AV1HW_s *hw, struct provider_aux_req_s *req)
 {
 	unsigned long flags;
-	struct AV1HW_s *hw = (struct AV1HW_s *)op_arg;
-	struct AV1_Common_s *cm = &hw->common;
-	struct BufferPool_s *pool = cm->buffer_pool;
+	unsigned int i;
 
-	if (type & VFRAME_EVENT_RECEIVER_RESET) {
-#if 0
-		unsigned long flags;
+	req->aux_buf = NULL;
+	req->aux_size = 0;
+	req->dv_enhance_exist = 0;
+	if (!req->vf || req->bot_flag)
+		return;
 
-		amhevc_stop();
-#ifndef CONFIG_AMLOGIC_POST_PROCESS_MANAGER
-		vf_light_unreg_provider(&vav1_vf_prov);
-#endif
-		spin_lock_irqsave(&hw->lock, flags);
-		vav1_local_init();
-		vav1_prot_init();
-		spin_unlock_irqrestore(&hw->lock, flags);
-#ifndef CONFIG_AMLOGIC_POST_PROCESS_MANAGER
-		vf_reg_provider(&vav1_vf_prov);
-#endif
-		amhevc_start();
-#endif
-	} else if (type & VFRAME_EVENT_RECEIVER_GET_AUX_DATA) {
-		struct provider_aux_req_s *req =
-			(struct provider_aux_req_s *)data;
-		unsigned char index;
+	spin_lock_irqsave(&hw->newframe_q_lock, flags);
+	for (i = 0; i < VF_POOL_SIZE; i++) {
+		struct vav1_aux *aux = &hw->vf_aux[i];
 
-		lock_buffer_pool(hw->common.buffer_pool, flags);
-		index = req->vf->index & 0xff;
-		req->aux_buf = NULL;
-		req->aux_size = 0;
-		if (req->bot_flag)
-			index = (req->vf->index >> 8) & 0xff;
-		if (index != 0xff
-			&& index < hw->used_buf_num) {
-			struct PIC_BUFFER_CONFIG_s *pic_config =
-				&pool->frame_bufs[index].buf;
-			req->aux_buf = pic_config->aux_data_buf;
-			req->aux_size = pic_config->aux_data_size;
-#if 0
-//def CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
-			if (hw->bypass_dvenl && !dolby_meta_with_el)
-				req->dv_enhance_exist = false;
-			else
-				req->dv_enhance_exist =
-					pic_config->dv_enhance_exist;
-			av1_print(hw, AOM_DEBUG_VFRAME,
-			"query dv_enhance_exist for pic (vf 0x%p, poc %d index %d) flag => %d, aux sizd 0x%x\n",
-			req->vf,
-			pic_config->POC, index,
-			req->dv_enhance_exist, req->aux_size);
-#else
-			req->dv_enhance_exist = 0;
-#endif
+		if (aux->data && (req->vf == &hw->vfpool[i] ||
+		    req->vf->src_fmt.sei_ptr == aux->data)) {
+			req->aux_buf = (char *)aux->data;
+			req->aux_size = aux->size;
+			break;
 		}
-		unlock_buffer_pool(hw->common.buffer_pool, flags);
+	}
+	spin_unlock_irqrestore(&hw->newframe_q_lock, flags);
+}
 
-		if (debug & AOM_DEBUG_AUX_DATA)
-			av1_print(hw, 0,
-			"%s(type 0x%x vf index 0x%x)=>size 0x%x\n",
-			__func__, type, index, req->aux_size);
+static void vav1_sweep_vf_aux(struct AV1HW_s *hw, bool keep_held)
+{
+	unsigned long flags;
+	unsigned int i;
+
+	/* Reset has closed the publish gate. Do not hand out queued frames. */
+	spin_lock_irqsave(&hw->display_q_lock, flags);
+	kfifo_reset(&hw->display_q);
+	spin_unlock_irqrestore(&hw->display_q_lock, flags);
+
+	spin_lock_irqsave(&hw->newframe_q_lock, flags);
+	for (i = 0; i < VF_POOL_SIZE; i++) {
+		if (keep_held && test_bit(i, hw->vf_held)) {
+			set_bit(i, hw->vf_retired);
+			continue;
+		}
+		vav1_clear_vf_aux(hw, &hw->vfpool[i]);
+	}
+	spin_unlock_irqrestore(&hw->newframe_q_lock, flags);
+}
+
+static int vav1_event_cb(int type, void *data, void *op_arg)
+{
+	struct AV1HW_s *hw = op_arg;
+
+	if (type & VFRAME_EVENT_RECEIVER_GET_AUX_DATA) {
+		vav1_get_vf_aux(hw, data);
 	} else if (type & VFRAME_EVENT_RECEIVER_REQ_STATE) {
-		struct provider_state_req_s *req =
-			(struct provider_state_req_s *)data;
+		struct provider_state_req_s *req = data;
+
 		if (req->req_type == REQ_STATE_SECURE)
 			req->req_result[0] = vdec_secure(hw_to_vdec(hw));
 		else
@@ -7423,11 +7293,11 @@ static bool vav1_submit_l1_or_publish(struct AV1HW_s *hw, struct vframe_s *vf,
 			item.session_id = hw->l1_session_id;
 			item.dw_ratio = hw->l1_dw_ratio;
 			item.analyze = eligible;
+			vf->hdr10_l1_session = item.session_id;
 			if (eligible) {
 				hw->l1_frame_seq++;
 				if (hw->l1_frame_seq == 0)
 					hw->l1_frame_seq = 1;
-				vf->hdr10_l1_session = hw->l1_session_id;
 				vf->hdr10_l1_frame_id = hw->l1_frame_seq;
 				item.frame_id = hw->l1_frame_seq;
 				item.reset_seq = dv_hdr10_l1_current_reset_seq();
@@ -7485,14 +7355,12 @@ static void vav1_l1_work(struct work_struct *work)
 			continue;
 		}
 
-		if (item.analyze && pending <= VAV1_L1_BACKLOG_SKIP_THRESH) {
-			dv_hdr10_l1_analyze_vframe(item.vf, item.session_id,
-						   item.frame_id, item.reset_seq,
-						   (int)item.dw_ratio);
-		} else {
-			item.vf->hdr10_l1_session = 0;
+		if (!item.analyze ||
+		    !dv_hdr10_l1_analyze_vframe(item.vf, item.session_id,
+					       item.frame_id, item.reset_seq,
+					       (int)item.dw_ratio,
+					       pending > VAV1_L1_BACKLOG_THRESH))
 			item.vf->hdr10_l1_frame_id = 0;
-		}
 
 		spin_lock_irqsave(&hw->l1_q_lock, flags);
 		enabled = hw->l1_dw_enabled &&
@@ -8236,6 +8104,12 @@ int av1_continue_decoding(struct AV1HW_s *hw, int obu_type)
 	if (hw->new_compressed_data)
 		WRITE_VREG(PIC_END_LCU_COUNT, 0);
 
+	/* This runs in the threaded IRQ after accepting a fresh frame header. */
+	if (hw->new_compressed_data && cm->cur_frame &&
+	    (obu_type == OBU_FRAME_HEADER || obu_type == OBU_FRAME))
+		vav1_collect_prefix_aux(hw, &cm->cur_frame->buf,
+				       cm->show_existing_frame, cm->show_frame);
+
 	if (ret > 0) {
 		/* the case when cm->show_existing_frame is 1 */
 		/*case 3016*/
@@ -8245,14 +8119,6 @@ int av1_continue_decoding(struct AV1HW_s *hw, int obu_type)
 			cm->show_existing_frame
 			);
 
-		if (cm->cur_frame) {
-			PIC_BUFFER_CONFIG* cur_pic_config = &cm->cur_frame->buf;
-			if (debug &
-				AV1_DEBUG_BUFMGR_MORE)
-				dump_aux_buf(hw);
-			set_pic_aux_data(hw,
-				cur_pic_config, 0, 0);
-		}
 		config_next_ref_info_hw(hw);
 
 		av1_print(hw, AOM_DEBUG_HW_MORE,
@@ -8274,16 +8140,6 @@ int av1_continue_decoding(struct AV1HW_s *hw, int obu_type)
 		PIC_BUFFER_CONFIG* cur_pic_config = &cm->cur_frame->buf;
 		PIC_BUFFER_CONFIG* prev_pic_config = &cm->prev_frame->buf;
 		//struct segmentation_lf *seg_4lf = &hw->seg_4lf_store;
-		if (debug &
-			AV1_DEBUG_BUFMGR_MORE)
-			dump_aux_buf(hw);
-		set_dv_data(hw);
-		if (cm->show_frame &&
-			hw->dv_data_buf != NULL)
-			copy_dv_data(hw, cur_pic_config);
-		/* to do:..
-		set_pic_aux_data(hw,
-			cur_pic_config, 0, 2);*/
 		hw->frame_decoded = 0;
 		pbi->bufmgr_proc_count++;
 		if (hw->new_compressed_data == 0) {
@@ -9077,10 +8933,14 @@ static int load_param(struct AV1HW_s *hw, union param_u *params, uint32_t dec_st
 
 static int av1_postproc(struct AV1HW_s *hw)
 {
+	int ret;
+
 	if (hw->postproc_done)
 		return 0;
 	hw->postproc_done = 1;
-	return av1_bufmgr_postproc(hw->pbi, hw->frame_decoded);
+	ret = av1_bufmgr_postproc(hw->pbi, hw->frame_decoded);
+	vav1_clear_presentation(hw);
+	return ret;
 }
 
 static int vav1_get_ps_info(struct AV1HW_s *hw, struct aml_vdec_ps_infos *ps)
@@ -9263,13 +9123,6 @@ static irqreturn_t vav1_isr_thread_fn(int irq, void *data)
 				}
 
 			}
-			/*
-			if (debug &
-				AV1_DEBUG_BUFMGR_MORE)
-				dump_aux_buf(hw);
-			set_aux_data(hw,
-				&cm->cur_frame->buf, 0, 0);
-			*/
 			if (/*hw->vf_pre_count == 0 ||*/ hw->low_latency_flag)
 				av1_postproc(hw);
 
@@ -9322,13 +9175,6 @@ static irqreturn_t vav1_isr_thread_fn(int irq, void *data)
 				config_next_ref_info_hw(hw);
 			}
 #endif
-			/*
-			if (debug &
-				AV1_DEBUG_BUFMGR_MORE)
-				dump_aux_buf(hw);
-			set_aux_data(hw,
-				&cm->cur_frame->buf, 0, 0);
-			*/
 			if (hw->low_latency_flag) {
 				av1_postproc(hw);
 				vdec_profile(hw_to_vdec(hw), VDEC_PROFILE_EVENT_CB);
@@ -9422,8 +9268,9 @@ static irqreturn_t vav1_isr_thread_fn(int irq, void *data)
 		bit_depth_luma = hw->aom_param.p.bit_depth;
 		bit_depth_chroma = hw->aom_param.p.bit_depth;
 		next_lcu_size = ((hw->aom_param.p.seq_flags >> 6) & 0x1) ? 128 : 64;
-		hw->video_signal_type = (hw->aom_param.p.video_signal_type << 16
-			| hw->aom_param.p.color_description);
+		hw->video_signal_type = vav1_sequence_signal(
+			((u32)hw->aom_param.p.video_signal_type << 16) |
+			hw->aom_param.p.color_description, hw->container_signal);
 
 	    if (next_lcu_size != hw->current_lcu_size) {
 			av1_print(hw, AOM_DEBUG_HW_MORE,
@@ -10199,8 +10046,10 @@ static int vav1_local_init(struct AV1HW_s *hw)
 		spin_lock_irqsave(&hw->newframe_q_lock, nq_flags);
 		INIT_KFIFO(hw->newframe_q);
 		for (i = 0; i < VF_POOL_SIZE; i++) {
-			const struct vframe_s *vf = &hw->vfpool[i];
+			struct vframe_s *vf = &hw->vfpool[i];
 
+			if (test_bit(i, hw->vf_held))
+				continue;
 			hw->vfpool[i].index = -1;
 			hw->vfpool[i].hdr10_l1_session = 0;
 			hw->vfpool[i].hdr10_l1_frame_id = 0;
@@ -10390,6 +10239,7 @@ static int vmav1_stop(struct AV1HW_s *hw)
 		vf_unreg_provider(&vav1_vf_prov);
 		hw->stat &= ~STAT_VF_HOOK;
 	}
+	vav1_sweep_vf_aux(hw, false);
 	av1_local_uninit(hw);
 	reset_process_time(hw);
 	uninit_mmu_buffers(hw);
@@ -10444,6 +10294,7 @@ static int vav1_stop(struct AV1HW_s *hw)
 		vf_unreg_provider(&vav1_vf_prov);
 		hw->stat &= ~STAT_VF_HOOK;
 	}
+	vav1_sweep_vf_aux(hw, false);
 	av1_local_uninit(hw);
 	uninit_mmu_buffers(hw);
 
@@ -11431,6 +11282,10 @@ static void reset(struct vdec_s *vdec)
 {
 	struct AV1HW_s *hw =
 		(struct AV1HW_s *)vdec->private;
+	struct provider_state_req_s req = { .req_type = REQ_STATE_SECURE };
+	bool keep_held = hw->is_used_v4l &&
+		!vf_notify_provider_by_name(hw->provider_name,
+					    VFRAME_EVENT_RECEIVER_REQ_STATE, &req);
 	bool had_l1 = READ_ONCE(hw->l1_dw_enabled) || hw->l1_dw_restore;
 
 	hw->l1_dw_restore = false;
@@ -11450,6 +11305,8 @@ static void reset(struct vdec_s *vdec)
 	vav1_l1_stop_and_drain(hw, false);
 	reset_process_time(hw);
 
+	/* V4L can reset while its receiver stays registered. */
+	vav1_sweep_vf_aux(hw, keep_held);
 	av1_bufmgr_ctx_reset(hw->pbi, &hw->av1_buffer_pool, &hw->common);
 	hw->pbi->private_data = hw;
 
@@ -11644,8 +11501,7 @@ static int ammvdec_av1_probe(struct platform_device *pdev)
 	int ret;
 	int config_val;
 	int i;
-	struct vframe_content_light_level_s content_light_level;
-	struct vframe_master_display_colour_s vf_dp;
+	char *config = NULL;
 	u32 work_buf_size;
 	struct BuffInfo_s *p_buf_info;
 
@@ -11663,7 +11519,6 @@ static int ammvdec_av1_probe(struct platform_device *pdev)
 		av1_print(hw, 0, "\nammvdec_av1 memory resource undefined.\n");
 		return -EFAULT;
 	}
-	memset(&vf_dp, 0, sizeof(struct vframe_master_display_colour_s));
 
 	hw = vzalloc(sizeof(struct AV1HW_s));
 	if (hw == NULL) {
@@ -11784,51 +11639,53 @@ static int ammvdec_av1_probe(struct platform_device *pdev)
 		hw->vav1_amstream_dec_info.rate = 30;
 	}
 
-	if ((debug & IGNORE_PARAM_FROM_CONFIG) == 0 &&
-			pdata->config_len) {
+	if (!(debug & IGNORE_PARAM_FROM_CONFIG) && pdata->config_len > 0)
+		config = kmemdup_nul(pdata->config,
+			min_t(size_t, pdata->config_len, sizeof(pdata->config)), GFP_KERNEL);
+	if (config) {
 #ifdef MULTI_INSTANCE_SUPPORT
 		int av1_buf_width = 0;
 		int av1_buf_height = 0;
 		/*use ptr config for doubel_write_mode, etc*/
-		av1_print(hw, 0, "pdata->config=%s\n", pdata->config);
-		if (get_config_int(pdata->config, "av1_double_write_mode",
+		av1_print(hw, 0, "config=%s\n", config);
+		if (get_config_int(config, "av1_double_write_mode",
 				&config_val) == 0)
 			hw->double_write_mode = config_val;
 		else
 			hw->double_write_mode = double_write_mode;
 #ifdef OW_TRIPLE_WRITE
-		if (get_config_int(pdata->config, "av1_triple_write_mode",
+		if (get_config_int(config, "av1_triple_write_mode",
 			&config_val) == 0)
 			hw->triple_write_mode = config_val;
 		else
 			hw->triple_write_mode = triple_write_mode;
 #endif
-		if (get_config_int(pdata->config, "save_buffer_mode",
+		if (get_config_int(config, "save_buffer_mode",
 				&config_val) == 0)
 			hw->save_buffer_mode = config_val;
 		else
 			hw->save_buffer_mode = 0;
-		if (get_config_int(pdata->config, "av1_buf_width",
+		if (get_config_int(config, "av1_buf_width",
 				&config_val) == 0) {
 			av1_buf_width = config_val;
 		}
-		if (get_config_int(pdata->config, "av1_buf_height",
+		if (get_config_int(config, "av1_buf_height",
 				&config_val) == 0) {
 			av1_buf_height = config_val;
 		}
 
-		if (get_config_int(pdata->config, "no_head",
+		if (get_config_int(config, "no_head",
 				&config_val) == 0)
 			hw->no_head = config_val;
 		else
 			hw->no_head = no_head;
 
 		/*use ptr config for max_pic_w, etc*/
-		if (get_config_int(pdata->config, "av1_max_pic_w",
+		if (get_config_int(config, "av1_max_pic_w",
 				&config_val) == 0) {
 				hw->max_pic_w = config_val;
 		}
-		if (get_config_int(pdata->config, "av1_max_pic_h",
+		if (get_config_int(config, "av1_max_pic_h",
 				&config_val) == 0) {
 				hw->max_pic_h = config_val;
 		}
@@ -11839,73 +11696,38 @@ static int ammvdec_av1_probe(struct platform_device *pdev)
 			av1_print(hw, 0, "use buf resolution\n");
 		}
 
-		if (get_config_int(pdata->config, "sidebind_type",
+		if (get_config_int(config, "sidebind_type",
 				&config_val) == 0)
 			hw->sidebind_type = config_val;
 
-		if (get_config_int(pdata->config, "sidebind_channel_id",
+		if (get_config_int(config, "sidebind_channel_id",
 				&config_val) == 0)
 			hw->sidebind_channel_id = config_val;
 
-		if (get_config_int(pdata->config,
+		if (get_config_int(config,
 			"parm_v4l_codec_enable",
 			&config_val) == 0)
 			hw->is_used_v4l = config_val;
 
-		if (get_config_int(pdata->config,
+		if (get_config_int(config,
 			"parm_v4l_buffer_margin",
 			&config_val) == 0)
 			hw->dynamic_buf_num_margin = config_val;
 
-		if (get_config_int(pdata->config,
+		if (get_config_int(config,
 			"parm_v4l_canvas_mem_mode",
 			&config_val) == 0)
 			hw->mem_map_mode = config_val & 0x3;
 
-		if (get_config_int(pdata->config,
+		if (get_config_int(config,
 			"parm_v4l_low_latency_mode",
 			&config_val) == 0)
 			hw->low_latency_flag = config_val;
 
 #endif
-		if (get_config_int(pdata->config, "HDRStaticInfo",
-				&vf_dp.present_flag) == 0
-				&& vf_dp.present_flag == 1) {
-			get_config_int(pdata->config, "mG.x",
-					&vf_dp.primaries[0][0]);
-			get_config_int(pdata->config, "mG.y",
-					&vf_dp.primaries[0][1]);
-			get_config_int(pdata->config, "mB.x",
-					&vf_dp.primaries[1][0]);
-			get_config_int(pdata->config, "mB.y",
-					&vf_dp.primaries[1][1]);
-			get_config_int(pdata->config, "mR.x",
-					&vf_dp.primaries[2][0]);
-			get_config_int(pdata->config, "mR.y",
-					&vf_dp.primaries[2][1]);
-			get_config_int(pdata->config, "mW.x",
-					&vf_dp.white_point[0]);
-			get_config_int(pdata->config, "mW.y",
-					&vf_dp.white_point[1]);
-			get_config_int(pdata->config, "mMaxDL",
-					&vf_dp.luminance[0]);
-			get_config_int(pdata->config, "mMinDL",
-					&vf_dp.luminance[1]);
-			vf_dp.content_light_level.present_flag = 1;
-			get_config_int(pdata->config, "mMaxCLL",
-					&content_light_level.max_content);
-			get_config_int(pdata->config, "mMaxFALL",
-					&content_light_level.max_pic_average);
-			vf_dp.content_light_level = content_light_level;
-			hw->video_signal_type = (1 << 29)
-					| (5 << 26)	/* unspecified */
-					| (0 << 25)	/* limit */
-					| (1 << 24)	/* color available */
-					| (9 << 16)	/* 2020 */
-					| (16 << 8)	/* 2084 */
-					| (9 << 0);	/* 2020 */
-		}
-		hw->vf_dp = vf_dp;
+		vav1_parse_hdr_config(config, &hw->container_mdcv, &hw->container_signal);
+		hw->vf_dp = hw->container_mdcv;
+		kfree(config);
 	} else {
 		u32 force_w, force_h;
 		if (!vdec_is_support_4k()) {

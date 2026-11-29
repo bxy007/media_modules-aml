@@ -1332,8 +1332,6 @@ typedef struct PIC_BUFFER_CONFIG_s {
 	u64 timestamp;
 
   /* hdr10 plus data */
-  u32 hdr10p_data_size;
-  char *hdr10p_data_buf;
   int vdec_data_index;
 #ifdef OW_TRIPLE_WRITE
 	unsigned long tw_y_adr;

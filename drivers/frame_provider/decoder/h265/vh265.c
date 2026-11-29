@@ -20,6 +20,7 @@
 #include "../../../common/chips/decoder_cpu_ver_info.h"
 #include "../../../stream_input/amports/amports_priv.h"
 #include "../utils/config_parser.h"
+#include "../utils/hdr_static_config.h"
 #include "../utils/decoder_bmmu_box.h"
 #include "../utils/decoder_mmu_box.h"
 #include "../utils/firmware.h"
@@ -1389,7 +1390,7 @@ struct vh265_l1_item {
 	bool analyze;
 };
 
-#define VH265_L1_BACKLOG_SKIP_THRESH 4
+#define VH265_L1_BACKLOG_THRESH 4
 
 struct hevc_dv_picture_id {
 	int slot;
@@ -1650,6 +1651,7 @@ struct hevc_state_s {
 
 	/* data for SEI_CONTENT_LIGHT_LEVEL */
 	unsigned int content_light_level[2];
+	struct vframe_master_display_colour_s container_mdcv;
 
 	u32 alternative_transfer_characteristics;
 
@@ -7999,6 +8001,20 @@ static void hevc_update_vf_ratio_control(struct hevc_state_s *hevc, struct vfram
 	hevc->ratio_control = vf->ratio_control;
 }
 
+static void vh265_seed_hdr_static(struct hevc_state_s *hevc, struct vframe_s *vf)
+{
+	struct vframe_master_display_colour_s *mdc = &vf->prop.master_display_colour;
+	u32 transfer = (vf->signal_type >> 8) & 0xff;
+	u32 primaries = (vf->signal_type >> 16) & 0xff;
+
+	if ((transfer == 16 || transfer == 0x30) && (primaries == 9 || primaries == 2)) {
+		*mdc = hevc->container_mdcv;
+	} else {
+		mdc->present_flag = 0;
+		mdc->content_light_level.present_flag = 0;
+	}
+}
+
 static void set_frame_info(struct hevc_state_s *hevc, struct vframe_s *vf, struct PIC_s *pic)
 {
 	int i, j;
@@ -8066,6 +8082,7 @@ static void set_frame_info(struct hevc_state_s *hevc, struct vframe_s *vf, struc
 		vf->signal_type = 0;
 
 	hevc->video_signal_type_debug = vf->signal_type;
+	vh265_seed_hdr_static(hevc, vf);
 
 	/* master_display_colour */
 	if (hevc->sei_present_flag & SEI_MASTER_DISPLAY_COLOR_MASK) {
@@ -8077,16 +8094,14 @@ static void set_frame_info(struct hevc_state_s *hevc, struct vframe_s *vf, struc
 			vf_dp->luminance[i] = hevc->luminance[i];
 		}
 		vf_dp->present_flag = 1;
-	} else
-		vf_dp->present_flag = 0;
+	}
 
 	/* content_light_level */
 	if (hevc->sei_present_flag & SEI_CONTENT_LIGHT_LEVEL_MASK) {
 		vf_dp->content_light_level.max_content = hevc->content_light_level[0];
 		vf_dp->content_light_level.max_pic_average = hevc->content_light_level[1];
 		vf_dp->content_light_level.present_flag = 1;
-	} else
-		vf_dp->content_light_level.present_flag = 0;
+	}
 
 	if (hevc->is_used_v4l && ((pic->sei_present_flag & SEI_HDR10PLUS_MASK) || (vf_dp->present_flag) || (vf_dp->content_light_level.present_flag))) {
 		struct aml_vdec_hdr_infos hdr;
@@ -9021,14 +9036,12 @@ static void vh265_l1_work(struct work_struct *work)
 			continue;
 		}
 
-		if (item.analyze && pending <= VH265_L1_BACKLOG_SKIP_THRESH) {
-			dv_hdr10_l1_analyze_vframe(item.vf, item.session_id,
-						   item.frame_id, item.reset_seq,
-						   (int)item.dw_ratio);
-		} else {
-			item.vf->hdr10_l1_session = 0;
+		if (!item.analyze ||
+		    !dv_hdr10_l1_analyze_vframe(item.vf, item.session_id,
+					       item.frame_id, item.reset_seq,
+					       (int)item.dw_ratio,
+					       pending > VH265_L1_BACKLOG_THRESH))
 			item.vf->hdr10_l1_frame_id = 0;
-		}
 
 		spin_lock_irqsave(&hevc->queue_lock, flags);
 		enabled = hevc->l1_dw_enabled &&
@@ -9140,11 +9153,12 @@ static bool vh265_submit_l1_or_publish(struct hevc_state_s *hevc, struct vframe_
 			item.session_id = hevc->l1_session_id;
 			item.dw_ratio = dw_ratio;
 			item.analyze = dw_ratio != 0;
+			/* Keep the route's session even if this frame is not analyzed. */
+			vf->hdr10_l1_session = item.session_id;
 			if (item.analyze) {
 				hevc->l1_frame_seq++;
 				if (hevc->l1_frame_seq == 0)
 					hevc->l1_frame_seq = 1;
-				vf->hdr10_l1_session = hevc->l1_session_id;
 				vf->hdr10_l1_frame_id = hevc->l1_frame_seq;
 				item.frame_id = hevc->l1_frame_seq;
 				item.reset_seq = dv_hdr10_l1_current_reset_seq();
@@ -13588,8 +13602,21 @@ static int ammvdec_h265_probe(struct platform_device *pdev)
 
 	hevc->platform_dev = pdev;
 
-	if (((get_dbg_flag(hevc) & IGNORE_PARAM_FROM_CONFIG) == 0) && pdata->config_len) {
+	if (((get_dbg_flag(hevc) & IGNORE_PARAM_FROM_CONFIG) == 0) && pdata->config_len > 0) {
 #ifdef CONFIG_AMLOGIC_MEDIA_MULTI_DEC
+		char *config = kmemdup_nul(pdata->config,
+			min_t(size_t, pdata->config_len, sizeof(pdata->config)), GFP_KERNEL);
+
+		if (config) {
+			if (vdec_parse_hdr_static_config(config, &hevc->container_mdcv)) {
+				/* Adding HDR config must preserve the original stream hints. */
+				if (pdata->sys_info)
+					hevc->vh265_amstream_dec_info = *pdata->sys_info;
+				else
+					hevc->vh265_amstream_dec_info.rate = 30;
+			}
+			kfree(config);
+		}
 		/*use ptr config for doubel_write_mode, etc*/
 		hevc_print(hevc, 0, "pdata->config=%s\n", pdata->config);
 

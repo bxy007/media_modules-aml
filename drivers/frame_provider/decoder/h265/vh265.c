@@ -1284,6 +1284,7 @@ struct PIC_s {
 	u32 frame_size; // For frame base mode
 	bool vframe_bound;
 	bool ip_mode;
+	bool dw_nv12;
 	u32 hdr10p_data_size;
 	char *hdr10p_data_buf;
 	u16 cuva_data_size;
@@ -1391,6 +1392,7 @@ struct vh265_l1_item {
 	u32 reset_seq;
 	u32 dw_ratio;
 	bool analyze;
+	bool dw_nv12;
 };
 
 #define VH265_L1_BACKLOG_THRESH 4
@@ -5678,6 +5680,8 @@ static void config_sao_hw(struct hevc_state_s *hevc, union param_u *params)
 		data32 |= (hevc_dw_stride_alignment(hevc) == 32 ? 1 : 2) << 14;
 	}
 
+	/* L1 reads the physical DW bytes, before the display canvas interprets them. */
+	cur_pic->dw_nv12 = !!(data32 & BIT(8));
 	WRITE_VREG(HEVC_SAO_CTRL1, data32);
 
 	if (double_write_mode & 0x10) {
@@ -9080,10 +9084,11 @@ static void vh265_l1_work(struct work_struct *work)
 		}
 
 		if (!item.analyze ||
-		    !dv_hdr10_l1_analyze_vframe(item.vf, item.session_id,
-					       item.frame_id, item.reset_seq,
-					       (int)item.dw_ratio,
-					       pending > VH265_L1_BACKLOG_THRESH))
+		    !dv_hdr10_l1_analyze_vframe_uv(item.vf, item.session_id,
+						  item.frame_id, item.reset_seq,
+						  (int)item.dw_ratio,
+						  pending > VH265_L1_BACKLOG_THRESH,
+						  item.dw_nv12))
 			item.vf->hdr10_l1_frame_id = 0;
 
 		spin_lock_irqsave(&hevc->queue_lock, flags);
@@ -9143,7 +9148,7 @@ static bool vh265_l1_stop_and_drain(struct hevc_state_s *hevc, bool wait_forever
 }
 
 static unsigned int vh265_l1_vf_dw_ratio(struct hevc_state_s *hevc,
-					  const struct vframe_s *vf)
+					  const struct vframe_s *vf, bool *dw_nv12)
 {
 	unsigned int index = vf->index & 0xff;
 	const struct PIC_s *pic;
@@ -9166,6 +9171,7 @@ static unsigned int vh265_l1_vf_dw_ratio(struct hevc_state_s *hevc,
 	    (pic->conf_win_left_offset || pic->conf_win_top_offset))
 		return 0;
 
+	*dw_nv12 = pic->dw_nv12;
 	return get_double_write_ratio(hevc, pic->double_write_mode);
 }
 
@@ -9184,7 +9190,8 @@ static bool vh265_submit_l1_or_publish(struct hevc_state_s *hevc, struct vframe_
 	if (vh265_l1_wq) {
 		unsigned long flags;
 		struct vh265_l1_item item;
-		unsigned int dw_ratio = vh265_l1_vf_dw_ratio(hevc, vf);
+		bool dw_nv12 = false;
+		unsigned int dw_ratio = vh265_l1_vf_dw_ratio(hevc, vf, &dw_nv12);
 		bool use_l1 = false;
 		unsigned int put_n = 0;
 
@@ -9195,6 +9202,7 @@ static bool vh265_submit_l1_or_publish(struct hevc_state_s *hevc, struct vframe_
 			item.vf = vf;
 			item.session_id = hevc->l1_session_id;
 			item.dw_ratio = dw_ratio;
+			item.dw_nv12 = dw_nv12;
 			item.analyze = dw_ratio != 0;
 			/* Keep the route's session even if this frame is not analyzed. */
 			vf->hdr10_l1_session = item.session_id;

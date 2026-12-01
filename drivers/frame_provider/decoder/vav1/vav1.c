@@ -6191,6 +6191,13 @@ static bool vav1_parse_hdr_mdcv(struct vframe_master_display_colour_s *mdc,
 	if (size < 24)
 		return false;
 
+	/* Keep existing usable mastering metadata when the new peak is out of range. */
+	max_lum = ((u64)get_unaligned_be32(payload + 16) * 10000 + 128) >> 8;
+	if (mdc->present_flag && mdc->luminance[0] >= 100U * 10000U &&
+	    mdc->luminance[0] <= 10000U * 10000U &&
+	    (max_lum < 100U * 10000U || max_lum > 10000U * 10000U))
+		return false;
+
 	/* Convert AV1 RGB and fixed-point values to the vframe SEI format. */
 	for (i = 0; i < 3; i++) {
 		for (j = 0; j < 2; j++) {
@@ -6206,7 +6213,6 @@ static bool vav1_parse_hdr_mdcv(struct vframe_master_display_colour_s *mdc,
 		mdc->white_point[i] = (xy * 50000U + 32768) >> 16;
 		payload += 2;
 	}
-	max_lum = ((u64)get_unaligned_be32(payload) * 10000 + 128) >> 8;
 	min_lum = ((u64)get_unaligned_be32(payload + 4) * 10000 + 8192) >> 14;
 	mdc->luminance[0] = min_t(u64, max_lum, U32_MAX);
 	mdc->luminance[1] = min_t(u64, min_lum, U32_MAX);
@@ -6229,16 +6235,24 @@ static void parse_metadata(struct AV1HW_s *hw, const u8 *data, u32 size,
 			av1_print(hw, AV1_DEBUG_SEI_DETAIL, "metadata_type:%u, size:%u\n",
 				  (record.type >> 24) - 0x10, payload_size);
 		switch (record.type & AV1_AUX_TAG_MASK) {
-		case AV1_AUX_CLL:
+		case AV1_AUX_CLL: {
+			struct vframe_content_light_level_s *cll;
+			u16 max_content, max_pic_average;
+
 			if (!mdc || payload_size < 4)
 				break;
-			mdc->content_light_level.max_content = get_unaligned_be16(p);
-			mdc->content_light_level.max_pic_average = get_unaligned_be16(p + 2);
-			mdc->content_light_level.present_flag = 1;
+			cll = &mdc->content_light_level;
+			max_content = get_unaligned_be16(p);
+			max_pic_average = get_unaligned_be16(p + 2);
+			if (max_content)
+				cll->max_content = max_content;
+			if (max_pic_average)
+				cll->max_pic_average = max_pic_average;
+			cll->present_flag = cll->max_content || cll->max_pic_average;
 			av1_print(hw, AV1_DEBUG_SEI_DETAIL, "CLL: %u/%u\n",
-				  mdc->content_light_level.max_content,
-				  mdc->content_light_level.max_pic_average);
+				  cll->max_content, cll->max_pic_average);
 			break;
+		}
 		case AV1_AUX_MDCV:
 			if (!mdc || !vav1_parse_hdr_mdcv(mdc, p, payload_size))
 				break;

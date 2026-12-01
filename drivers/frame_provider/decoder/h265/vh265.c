@@ -8058,7 +8058,7 @@ static void vh265_seed_hdr_static(struct hevc_state_s *hevc, struct vframe_s *vf
 		*mdc = hevc->container_mdcv;
 	} else {
 		mdc->present_flag = 0;
-		mdc->content_light_level.present_flag = 0;
+		memset(&mdc->content_light_level, 0, sizeof(mdc->content_light_level));
 	}
 }
 
@@ -8130,8 +8130,12 @@ static void set_frame_info(struct hevc_state_s *hevc, struct vframe_s *vf, struc
 	hevc->video_signal_type_debug = vf->signal_type;
 	vh265_seed_hdr_static(hevc, vf);
 
-	/* master_display_colour */
-	if (hevc->sei_present_flag & SEI_MASTER_DISPLAY_COLOR_MASK) {
+	/* Keep seeded mastering metadata when the SEI peak is out of range. */
+	if ((hevc->sei_present_flag & SEI_MASTER_DISPLAY_COLOR_MASK) &&
+	    (!vf_dp->present_flag || vf_dp->luminance[0] < 100U * 10000U ||
+	     vf_dp->luminance[0] > 10000U * 10000U ||
+	     (hevc->luminance[0] >= 100U * 10000U &&
+	      hevc->luminance[0] <= 10000U * 10000U))) {
 		for (i = 0; i < 3; i++)
 			for (j = 0; j < 2; j++)
 				vf_dp->primaries[i][j] = hevc->primaries[i][j];
@@ -8144,9 +8148,13 @@ static void set_frame_info(struct hevc_state_s *hevc, struct vframe_s *vf, struc
 
 	/* content_light_level */
 	if (hevc->sei_present_flag & SEI_CONTENT_LIGHT_LEVEL_MASK) {
-		vf_dp->content_light_level.max_content = hevc->content_light_level[0];
-		vf_dp->content_light_level.max_pic_average = hevc->content_light_level[1];
-		vf_dp->content_light_level.present_flag = 1;
+		struct vframe_content_light_level_s *cll = &vf_dp->content_light_level;
+
+		if (hevc->content_light_level[0])
+			cll->max_content = hevc->content_light_level[0];
+		if (hevc->content_light_level[1])
+			cll->max_pic_average = hevc->content_light_level[1];
+		cll->present_flag = cll->max_content || cll->max_pic_average;
 	}
 
 	if (hevc->is_used_v4l && ((pic->sei_present_flag & SEI_HDR10PLUS_MASK) || (vf_dp->present_flag) || (vf_dp->content_light_level.present_flag))) {

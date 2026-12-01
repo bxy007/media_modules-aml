@@ -54,6 +54,7 @@
 #include <linux/amlogic/media/video_sink/video.h>
 #include <linux/amlogic/media/codec_mm/configs.h>
 #include "../utils/config_parser.h"
+#include "../utils/hdr_static_config.h"
 #include "../utils/firmware.h"
 #include "../../../common/chips/decoder_cpu_ver_info.h"
 #include "../utils/vdec_v4l2_buffer_ops.h"
@@ -11444,7 +11445,6 @@ static int ammvdec_vp9_probe(struct platform_device *pdev)
 	int config_val;
 	int transfer_val;
 	int i;
-	struct vframe_content_light_level_s content_light_level;
 	struct vframe_master_display_colour_s vf_dp;
 
 	struct VP9Decoder_s *pbi = NULL;
@@ -11621,35 +11621,7 @@ static int ammvdec_vp9_probe(struct platform_device *pdev)
 			&config_val) == 0)
 			pbi->low_latency_flag = config_val;
 #endif
-		if (get_config_int(pdata->config, "HDRStaticInfo",
-				&vf_dp.present_flag) == 0
-				&& vf_dp.present_flag == 1) {
-			get_config_int(pdata->config, "mG.x",
-					&vf_dp.primaries[0][0]);
-			get_config_int(pdata->config, "mG.y",
-					&vf_dp.primaries[0][1]);
-			get_config_int(pdata->config, "mB.x",
-					&vf_dp.primaries[1][0]);
-			get_config_int(pdata->config, "mB.y",
-					&vf_dp.primaries[1][1]);
-			get_config_int(pdata->config, "mR.x",
-					&vf_dp.primaries[2][0]);
-			get_config_int(pdata->config, "mR.y",
-					&vf_dp.primaries[2][1]);
-			get_config_int(pdata->config, "mW.x",
-					&vf_dp.white_point[0]);
-			get_config_int(pdata->config, "mW.y",
-					&vf_dp.white_point[1]);
-			get_config_int(pdata->config, "mMaxDL",
-					&vf_dp.luminance[0]);
-			get_config_int(pdata->config, "mMinDL",
-					&vf_dp.luminance[1]);
-			vf_dp.content_light_level.present_flag = 1;
-			get_config_int(pdata->config, "mMaxCLL",
-					&content_light_level.max_content);
-			get_config_int(pdata->config, "mMaxFALL",
-					&content_light_level.max_pic_average);
-
+		if (vdec_parse_hdr_static_config(pdata->config, &vf_dp)) {
 			get_config_int(pdata->config, "mTransfer",
 					&transfer_val);
 
@@ -11658,7 +11630,6 @@ static int ammvdec_vp9_probe(struct platform_device *pdev)
 
 			vp9_print(pbi, 0, "transfer_val=%d\n",transfer_val);
 
-			vf_dp.content_light_level = content_light_level;
 			pbi->video_signal_type = (1 << 29)
 					| (5 << 26)	/* unspecified */
 					| (0 << 25)	/* limit */

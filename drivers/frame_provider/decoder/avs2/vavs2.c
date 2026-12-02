@@ -52,7 +52,7 @@
 
 #include <linux/amlogic/media/video_sink/video.h>
 #include <linux/amlogic/media/codec_mm/configs.h>
-#include "../utils/config_parser.h"
+#include "../utils/hdr_static_config.h"
 #include "../utils/firmware.h"
 #include "../../../common/chips/decoder_cpu_ver_info.h"
 #include "../utils/secprot.h"
@@ -2263,7 +2263,8 @@ static void uninit_mmu_buffers(struct AVS2Decoder_s *dec)
 /*ndef MV_USE_FIXED_BUF*/
 	dealloc_mv_bufs(dec);
 #endif
-	decoder_mmu_box_free(dec->mmu_box);
+	if (dec->mmu_box)
+		decoder_mmu_box_free(dec->mmu_box);
 	dec->mmu_box = NULL;
 
 	if (dec->bmmu_box)
@@ -4429,8 +4430,8 @@ static void set_canvas(struct AVS2Decoder_s *dec,
 
 static void set_frame_info(struct AVS2Decoder_s *dec, struct vframe_s *vf)
 {
-	unsigned int ar = 0;
-	unsigned int pixel_ratio = 0;;
+	u64 ar = 0;
+	unsigned int pixel_ratio;
 
 	vf->duration = dec->frame_dur;
 	vf->duration_pulldown = 0;
@@ -4440,44 +4441,46 @@ static void set_frame_info(struct AVS2Decoder_s *dec, struct vframe_s *vf)
 
 	pixel_ratio = dec->vavs2_amstream_dec_info.ratio;
 
-	if (dec->vavs2_ratio == 0) {
-			/* always stretch to 16:9 */
-			vf->ratio_control |= (0x90 <<
-					DISP_RATIO_ASPECT_RATIO_BIT);
+	if (!dec->vavs2_ratio || !vf->width || !vf->height) {
+		/* Default to 16:9 when geometry is unavailable. */
+		ar = 0x90;
+		vf->sar_width = 1;
+		vf->sar_height = 1;
+	} else {
+		switch (pixel_ratio) {
+		case 1:
 			vf->sar_width = 1;
 			vf->sar_height = 1;
-		} else {
-			switch (pixel_ratio) {
-			case 1:
-				vf->sar_width = 1;
-				vf->sar_height = 1;
-				ar = (vf->height * dec->vavs2_ratio) / vf->width;
-				break;
-			case 2:
-				vf->sar_width = 4;
-				vf->sar_height = 3;
-				ar = (vf->height * 3 * dec->vavs2_ratio) / (vf->width * 4);
-				break;
-			case 3:
-				vf->sar_width = 16;
-				vf->sar_height = 9;
-				ar = (vf->height * 9 * dec->vavs2_ratio) / (vf->width * 16);
-				break;
-			case 4:
-				vf->sar_width = 221;
-				vf->sar_height = 100;
-				ar = (vf->height * 100 * dec->vavs2_ratio) / (vf->width *
-						221);
-				break;
-			default:
-				vf->sar_width = 1;
-				vf->sar_height = 1;
-				ar = (vf->height * dec->vavs2_ratio) / vf->width;
-				break;
-			}
+			ar = ((u64)vf->height * dec->vavs2_ratio) / vf->width;
+			break;
+		case 2:
+			vf->sar_width = 4;
+			vf->sar_height = 3;
+			ar = ((u64)vf->height * 3 * dec->vavs2_ratio) /
+			     ((u64)vf->width * 4);
+			break;
+		case 3:
+			vf->sar_width = 16;
+			vf->sar_height = 9;
+			ar = ((u64)vf->height * 9 * dec->vavs2_ratio) /
+			     ((u64)vf->width * 16);
+			break;
+		case 4:
+			vf->sar_width = 221;
+			vf->sar_height = 100;
+			ar = ((u64)vf->height * 100 * dec->vavs2_ratio) /
+			     ((u64)vf->width * 221);
+			break;
+		default:
+			vf->sar_width = 256;
+			vf->sar_height = dec->vavs2_ratio;
+			ar = DIV_ROUND_CLOSEST_ULL((u64)vf->height *
+				dec->vavs2_ratio, vf->width);
+			break;
 		}
+	}
 
-	ar = min_t(u32, ar, DISP_RATIO_ASPECT_RATIO_MAX);
+	ar = min_t(u64, ar, DISP_RATIO_ASPECT_RATIO_MAX);
 	vf->ratio_control = (ar << DISP_RATIO_ASPECT_RATIO_BIT);
 
 	vf->sidebind_type = dec->sidebind_type;
@@ -4936,7 +4939,6 @@ static void set_vframe(struct AVS2Decoder_s *dec,
 		if (pic->bit_depth == AVS2_BITS_8)
 			vf->bitdepth |= BITDEPTH_SAVING_MODE;
 
-		set_frame_info(dec, vf);
 		/* if((vf->width!=pic->width)|
 			(vf->height!=pic->height)) */
 		/* pr_info("aaa: %d/%d, %d/%d\n",
@@ -4952,6 +4954,7 @@ static void set_vframe(struct AVS2Decoder_s *dec,
 			vf->width = (force_w_h >> 16) & 0xffff;
 			vf->height = force_w_h & 0xffff;
 		}
+		set_frame_info(dec, vf);
 		vf->compWidth = pic->pic_w;
 		vf->compHeight = pic->pic_h;
 		if (force_fps & 0x100) {
@@ -6017,7 +6020,7 @@ static irqreturn_t vavs2_isr_thread_fn(int irq, void *data)
 
 
 		if (dec->video_ori_signal_type !=
-			((dec->avs2_dec.param.p.video_signal_type << 16)
+			(((u32)dec->avs2_dec.param.p.video_signal_type << 16)
 			| dec->avs2_dec.param.p.color_description)) {
 			u32 v = dec->avs2_dec.param.p.video_signal_type;
 			u32 c = dec->avs2_dec.param.p.color_description;
@@ -7766,33 +7769,61 @@ static void avs2_dump_state(struct vdec_s *vdec)
 
 }
 
+static void free_avs2_instance(struct vdec_s *pdata, struct AVS2Decoder_s *dec)
+{
+	if (dec->rdma_adr)
+		dma_free_coherent(amports_get_dma_device(), RDMA_SIZE,
+				  dec->rdma_adr, dec->rdma_phy_adr);
+	pdata->dec_status = NULL;
+	pdata->private = NULL;
+	vfree(dec);
+}
+
+static u32 avs2_parse_hdr_config(const char *config,
+				 struct vframe_master_display_colour_s *seed)
+{
+	int transfer = 0, primaries = 0, matrix = 0, full_range = 0;
+	u32 signal = 0;
+
+	if (vdec_parse_hdr_static_config(config, seed)) {
+		/* Legacy userspace uses this key to request a BT.2020 PQ signal. */
+		signal = BIT(29) | (5U << 26) | BIT(24) | (9U << 16) | (16U << 8) | 9U;
+	} else if (vdec_parse_hdr_static_config_key(config, "avs2_static_metadata", seed) &&
+		   !seed->present_flag) {
+		/* Broadcast streams can signal only the luminance and content light levels. */
+		vdec_config_luminance(config, seed->luminance);
+	}
+
+	if (!get_config_int(config, "mTransfer", &transfer) && (transfer == 16 || transfer == 18) &&
+	    !get_config_int(config, "mPrimaries", &primaries) && primaries == 9 &&
+	    !get_config_int(config, "mMatrix", &matrix) && (matrix == 9 || matrix == 10)) {
+		signal = BIT(29) | (5U << 26) | BIT(24) | (primaries << 16) |
+			 (transfer << 8) | matrix;
+		if (!get_config_int(config, "mFullRange", &full_range) && full_range == 1)
+			signal |= BIT(25);
+	}
+	return signal;
+}
+
 static int ammvdec_avs2_probe(struct platform_device *pdev)
 {
 	struct vdec_s *pdata = *(struct vdec_s **)pdev->dev.platform_data;
 	int ret;
 	int config_val;
 	int i;
-	struct vframe_content_light_level_s content_light_level;
-	struct vframe_master_display_colour_s vf_dp;
-
-	struct BUF_s BUF[MAX_BUF_NUM];
-	struct AVS2Decoder_s *dec = NULL;
+	struct vframe_master_display_colour_s vf_dp = { 0 };
+	struct AVS2Decoder_s *dec;
 	pr_info("%s\n", __func__);
 	if (pdata == NULL) {
 		pr_info("\nammvdec_avs2 memory resource undefined.\n");
 		return -EFAULT;
 	}
-	/*dec = (struct AVS2Decoder_s *)devm_kzalloc(&pdev->dev,
-		sizeof(struct AVS2Decoder_s), GFP_KERNEL);*/
-	memset(&vf_dp, 0, sizeof(struct vframe_master_display_colour_s));
-	dec = vmalloc(sizeof(struct AVS2Decoder_s));
-	memset(dec, 0, sizeof(struct AVS2Decoder_s));
+	dec = vzalloc(sizeof(*dec));
 	if (dec == NULL) {
 		pr_err("\nammvdec_avs2 device data allocation failed\n");
 		return -ENOMEM;
 	}
 	if (pdata->parallel_dec == 1) {
-		int i;
 		for (i = 0; i < AVS2_MAX_BUFFER_NUM; i++) {
 			dec->avs2_dec.frm_pool[i].y_canvas_index = -1;
 			dec->avs2_dec.frm_pool[i].uv_canvas_index = -1;
@@ -7810,15 +7841,15 @@ static int ammvdec_avs2_probe(struct platform_device *pdev)
 	pdata->threaded_irq_handler = avs2_threaded_irq_cb;
 	pdata->dump_state = avs2_dump_state;
 
-	memcpy(&BUF[0], &dec->m_BUF[0], sizeof(struct BUF_s) * MAX_BUF_NUM);
-	memset(dec, 0, sizeof(struct AVS2Decoder_s));
-	memcpy(&dec->m_BUF[0], &BUF[0], sizeof(struct BUF_s) * MAX_BUF_NUM);
-
 	dec->index = pdev->id;
 	dec->m_ins_flag = 1;
 
 	if (is_rdma_enable()) {
 		dec->rdma_adr = dma_alloc_coherent(amports_get_dma_device(), RDMA_SIZE, &dec->rdma_phy_adr, GFP_KERNEL);
+		if (!dec->rdma_adr) {
+			free_avs2_instance(pdata, dec);
+			return -ENOMEM;
+		}
 		for (i = 0; i < SCALELUT_DATA_WRITE_NUM; i++) {
 			dec->rdma_adr[i * 4] = HEVC_IQIT_SCALELUT_WR_ADDR & 0xfff;
 			dec->rdma_adr[i * 4 + 1] = i;
@@ -7873,7 +7904,7 @@ static int ammvdec_avs2_probe(struct platform_device *pdev)
 			&config_val) == 0)
 			dec->dynamic_buf_margin = config_val;
 		else
-			dec->dynamic_buf_margin = 0;
+			dec->dynamic_buf_margin = dynamic_buf_num_margin;
 
 		if (get_config_int(pdata->config, "sidebind_type",
 				&config_val) == 0)
@@ -7883,43 +7914,7 @@ static int ammvdec_avs2_probe(struct platform_device *pdev)
 				&config_val) == 0)
 			dec->sidebind_channel_id = config_val;
 
-		if (get_config_int(pdata->config, "HDRStaticInfo",
-				&vf_dp.present_flag) == 0
-				&& vf_dp.present_flag == 1) {
-			get_config_int(pdata->config, "mG.x",
-					&vf_dp.primaries[0][0]);
-			get_config_int(pdata->config, "mG.y",
-					&vf_dp.primaries[0][1]);
-			get_config_int(pdata->config, "mB.x",
-					&vf_dp.primaries[1][0]);
-			get_config_int(pdata->config, "mB.y",
-					&vf_dp.primaries[1][1]);
-			get_config_int(pdata->config, "mR.x",
-					&vf_dp.primaries[2][0]);
-			get_config_int(pdata->config, "mR.y",
-					&vf_dp.primaries[2][1]);
-			get_config_int(pdata->config, "mW.x",
-					&vf_dp.white_point[0]);
-			get_config_int(pdata->config, "mW.y",
-					&vf_dp.white_point[1]);
-			get_config_int(pdata->config, "mMaxDL",
-					&vf_dp.luminance[0]);
-			get_config_int(pdata->config, "mMinDL",
-					&vf_dp.luminance[1]);
-			vf_dp.content_light_level.present_flag = 1;
-			get_config_int(pdata->config, "mMaxCLL",
-					&content_light_level.max_content);
-			get_config_int(pdata->config, "mMaxFALL",
-					&content_light_level.max_pic_average);
-			vf_dp.content_light_level = content_light_level;
-			dec->video_signal_type = (1 << 29)
-					| (5 << 26)	/* unspecified */
-					| (0 << 25)	/* limit */
-					| (1 << 24)	/* color available */
-					| (9 << 16)	/* 2020 */
-					| (16 << 8)	/* 2084 */
-					| (9 << 0);	/* 2020 */
-		}
+		dec->video_signal_type = avs2_parse_hdr_config(pdata->config, &vf_dp);
 		dec->vf_dp = vf_dp;
 	} else
 #endif
@@ -7938,10 +7933,9 @@ static int ammvdec_avs2_probe(struct platform_device *pdev)
 #else
 	if (amvdec_avs2_mmu_init(dec) < 0) {
 		pr_err("avs2 alloc bmmu box failed!!\n");
-		if (is_rdma_enable())
-			dma_free_coherent(amports_get_dma_device(), RDMA_SIZE, dec->rdma_adr, dec->rdma_phy_adr);
-		/* devm_kfree(&pdev->dev, (void *)dec); */
-		vfree((void *)dec);
+		if (dec->mmu_box)
+			uninit_mmu_buffers(dec);
+		free_avs2_instance(pdata, dec);
 		return -1;
 	}
 	dec->cma_alloc_count = PAGE_ALIGN(work_buf_size) / PAGE_SIZE;
@@ -7950,8 +7944,7 @@ static int ammvdec_avs2_probe(struct platform_device *pdev)
 			&dec->cma_alloc_addr);
 	if (ret < 0) {
 		uninit_mmu_buffers(dec);
-		/* devm_kfree(&pdev->dev, (void *)dec); */
-		vfree((void *)dec);
+		free_avs2_instance(pdata, dec);
 		return ret;
 	}
 	dec->buf_start = dec->cma_alloc_addr;
@@ -7983,9 +7976,7 @@ static int ammvdec_avs2_probe(struct platform_device *pdev)
 		pr_err("\namvdec_avs2 init failed.\n");
 		avs2_local_uninit(dec);
 		uninit_mmu_buffers(dec);
-		/* devm_kfree(&pdev->dev, (void *)dec); */
-		vfree((void *)dec);
-		pdata->dec_status = NULL;
+		free_avs2_instance(pdata, dec);
 		return -ENODEV;
 	}
 	vdec_set_prepare_level(pdata, start_decode_buf_level);
@@ -8031,8 +8022,7 @@ static int ammvdec_avs2_remove(struct platform_device *pdev)
 	pr_info("pts missed %ld, pts hit %ld, duration %d\n",
 		   dec->pts_missed, dec->pts_hit, dec->frame_dur);
 #endif
-	/* devm_kfree(&pdev->dev, (void *)dec); */
-	vfree((void *)dec);
+	free_avs2_instance(pdata, dec);
 	return 0;
 }
 

@@ -49,7 +49,11 @@
 #define TRACE 0
 #define LIWR_FIX 0
 #define pow2(a, b) (1<<b)
-#define io_printf pr_info
+#define io_printf(fmt, args...) \
+	do { \
+		if (avs_get_debug_flag() & AVS_DEBUG_PRINT) \
+			pr_info(fmt, ##args); \
+	} while (0)
 
 static unsigned char *local_heap_adr;
 static int local_heap_size;
@@ -842,7 +846,7 @@ void init_es(void)
 
 }
 
-void push_es(int value, int num)
+void push_es(u32 value, int num)
 {
 	unsigned char wr_es_data;
 	int push_num;
@@ -859,7 +863,7 @@ void push_es(int value, int num)
 			push_num = num;
 
 		num = num - push_num;
-		push_value = (value >> num);
+		push_value = num < 32 ? (value >> num) & ((1U << push_num) - 1) : 0;
 
 		es_res = (es_res << push_num) | push_value;
 		es_res_ptr = es_res_ptr + push_num;
@@ -1414,31 +1418,20 @@ int chroma_format;
 int get_bits(unsigned char buffer[], int totbitoffset, int *info, int bytecount,
 		int numbits)
 {
-	register int inf;
-	long byteoffset;
-	int bitoffset;
-
+	u32 inf = 0;
 	int bitcounter = numbits;
 
-	byteoffset = totbitoffset / 8;
-	bitoffset = 7 - (totbitoffset % 8);
-
-	inf = 0;
-	while (numbits) {
-		inf <<= 1;
-		inf |= (buffer[byteoffset] & (0x01 << bitoffset)) >> bitoffset;
-		numbits--;
-		bitoffset--;
-		if (bitoffset < 0) {
-			byteoffset++;
-			bitoffset += 8;
-			if (byteoffset > bytecount)
-				return -1;
-		}
+	if (totbitoffset < 0 || numbits < 0 || numbits > 32 ||
+	    totbitoffset > bytecount * 8 || numbits > bytecount * 8 - totbitoffset) {
+		transcoding_error_flag = 1;
+		return -1;
 	}
-
+	while (numbits-- > 0) {
+		inf = (inf << 1) |
+			((buffer[totbitoffset / 8] >> (7 - totbitoffset % 8)) & 1);
+		totbitoffset++;
+	}
 	*info = inf;
-
 
 	return bitcounter;
 }
@@ -1517,7 +1510,8 @@ int u_v(int leninbits, char *tracestring)
 	sym->type = SE_HEADER;
 	sym->mapping = linfo_ue;
 	sym->len = leninbits;
-	read_syntaxelement_flc(sym);
+	if (read_syntaxelement_flc(sym) < 0)
+		return 0;
 
 	return sym->inf;
 }
@@ -1572,11 +1566,18 @@ const int NCBP[64][2] = {{4, 0}, {16, 19}, {17, 16}, {19, 15}, {14, 18},
 
 unsigned int s1, t1, value_s, value_t;
 unsigned char dec_bypass, dec_final;
+static int dcodestrm_max_len;
 
-#define get_byte() {                                         \
-	dbuffer = dcodestrm[(*dcodestrm_len)++];\
-	dbits_to_go = 7;                        \
-}
+#define get_byte() do {                                         \
+	if (*dcodestrm_len >= 0 &&                              \
+	    *dcodestrm_len < dcodestrm_max_len) {               \
+		dbuffer = dcodestrm[(*dcodestrm_len)++];        \
+	} else {                                                \
+		transcoding_error_flag = 1;                     \
+		dbuffer = 0xff;                                 \
+	}                                                       \
+	dbits_to_go = 7;                                        \
+} while (0)
 
 #define dbuffer         (dep->dbuffer)
 #define dbits_to_go     (dep->dbits_to_go)
@@ -1647,7 +1648,11 @@ unsigned int biari_decode_symbol(struct decoding_environment_s *dep,
 
 		}
 
-		while (t_rlps < QUARTER) {
+		if (!t_rlps) {
+			transcoding_error_flag = 1;
+			return 1;
+		}
+		while (t_rlps < QUARTER && !transcoding_error_flag) {
 			t_rlps = t_rlps << 1;
 			if (--dbits_to_go < 0)
 				get_byte();
@@ -1660,7 +1665,7 @@ unsigned int biari_decode_symbol(struct decoding_environment_s *dep,
 		t1 = t_rlps & 0xff;
 
 		value_s = 0;
-		while (value_t < QUARTER) {
+		while (value_t < QUARTER && !transcoding_error_flag) {
 			int j;
 
 			if (--dbits_to_go < 0)
@@ -1794,7 +1799,11 @@ unsigned int biari_decode_symbolw(struct decoding_environment_s *dep,
 			value_t = 256 + value_t - t2;
 		}
 
-		while (t_rlps < QUARTER) {
+		if (!t_rlps) {
+			transcoding_error_flag = 1;
+			return 1;
+		}
+		while (t_rlps < QUARTER && !transcoding_error_flag) {
 			t_rlps = t_rlps << 1;
 			if (--dbits_to_go < 0)
 				get_byte();
@@ -1806,7 +1815,7 @@ unsigned int biari_decode_symbolw(struct decoding_environment_s *dep,
 		t1 = t_rlps & 0xff;
 
 		value_s = 0;
-		while (value_t < QUARTER) {
+		while (value_t < QUARTER && !transcoding_error_flag) {
 			int j;
 
 			if (--dbits_to_go < 0)
@@ -2015,8 +2024,11 @@ void readrunlenghtfrombuffer_aec(struct syntaxelement *se, struct img_par *img,
 	pctx = img->current_slice->tex_ctx->one_contexts[0];
 	symbol = 0;
 	ctx = 0;
-	while (biari_decode_symbol(dep_dp, pctx + ctx) == 0) {
-		symbol += 1;
+	while (!transcoding_error_flag && biari_decode_symbol(dep_dp, pctx + ctx) == 0) {
+		if (++symbol > img->pic_size_inmbs - img->current_mb_nr) {
+			transcoding_error_flag = 1;
+			break;
+		}
 		ctx++;
 		if (ctx >= 3)
 			ctx = 3;
@@ -2128,7 +2140,11 @@ unsigned int unary_bin_decode(struct decoding_environment_s *dep_dp,
 	do {
 		l = 1 - biari_decode_symbol(dep_dp, ictx);
 		symbol++;
-	} while (l != 0);
+		if (symbol > 64) {
+			transcoding_error_flag = 1;
+			break;
+		}
+	} while (l != 0 && !transcoding_error_flag);
 	return symbol;
 }
 
@@ -2199,6 +2215,11 @@ int slice_header(char *buf, int startcodepos, int length)
 
 	mb_column = 0;
 
+	if (!buf || startcodepos < 0 || length <= startcodepos ||
+	    length > MAX_CODED_FRAME_SIZE) {
+		transcoding_error_flag = 1;
+		return -1;
+	}
 	memcpy(curr_stream->stream_buffer, buf, length);
 	curr_stream->code_len = curr_stream->bitstream_length = length;
 
@@ -2234,6 +2255,10 @@ int slice_header(char *buf, int startcodepos, int length)
 		mb_height = (vertical_size + 15) / 16;
 
 
+	if (mb_row >= mb_height) {
+		transcoding_error_flag = 1;
+		return -EINVAL;
+	}
 	mb_index = mb_row * mb_width + mb_column;
 
 	if (!img->picture_structure && img->type == I_IMG
@@ -2363,10 +2388,11 @@ int start_codeposition;
 int first_slice_length;
 int first_slice_startpos;
 
-int bitstream_buf_used;
-int startcode_offset;
+static int startcode_offset;
 
-int bitstream_read_ptr;
+static u32 bitstream_read_ptr;
+static u32 vld_mem_ring_size;
+static int bitstream_bytes_read;
 
 int demulate_enable;
 
@@ -2415,62 +2441,33 @@ void check_type(int startcode)
  * Attention:
  *************************************************************************
  */
-int clear_nextbyte(struct inputstream_s *p)
+static int refill_input(struct inputstream_s *p)
 {
-	int i, k, j;
-	unsigned char temp[3];
+	int remaining = p->ibuf_bytesnum - p->ibyte_position;
 
-	i = p->ibyte_position;
-	k = p->ibuf_bytesnum - i;
-	if (k < 3) {
-		for (j = 0; j < k; j++)
-			temp[j] = p->buf[i + j];
+	memmove(p->buf, p->buf + p->ibyte_position, remaining);
+	p->ibuf_bytesnum = remaining +
+		read_bitstream(p->buf + remaining, SVA_STREAM_BUF_SIZE - remaining);
+	p->ibyte_position = 0;
+	return p->ibuf_bytesnum;
+}
 
-		p->ibuf_bytesnum = read_bitstream(p->buf + k,
-				SVA_STREAM_BUF_SIZE - k);
-		bitstream_buf_used++;
-		if (p->ibuf_bytesnum == 0) {
-			if (k > 0) {
-				while (k > 0) {
-					p->upre_3bytes = ((p->upre_3bytes << 8)
-							| p->buf[i])
-							& 0x00ffffff;
-					if (p->upre_3bytes < 4
-							&& demulate_enable) {
-						p->uclear_bits =
-						(p->uclear_bits
-						<< 6)
-						| (p->buf[i]
-						>> 2);
-						p->iclear_bitsnum += 6;
-						stat_bits_ptr->emulate_bits
-						+= 2;
-					} else {
-						p->uclear_bits = (p->uclear_bits
-						<< 8)
-						| p->buf[i];
-						p->iclear_bitsnum += 8;
-					}
-					p->ibyte_position++;
-					k--;
-					i++;
-				}
-				return 0;
-			} else {
-				return -1;
-			}
-		} else {
-			for (j = 0; j < k; j++)
-				p->buf[j] = temp[j];
-			p->ibuf_bytesnum += k;
-			i = p->ibyte_position = 0;
-		}
+static int clear_nextbyte(struct inputstream_s *p)
+{
+	int i = p->ibyte_position;
+
+	if (p->ibuf_bytesnum - i < 3) {
+		if (!refill_input(p))
+			return -1;
+		i = 0;
 	}
-	if (p->buf[i] == 0 && p->buf[i + 1] == 0 && p->buf[i + 2] == 1)
+	if (p->ibuf_bytesnum - i >= 3 &&
+	    !p->buf[i] && !p->buf[i + 1] && p->buf[i + 2] == 1)
 		return -2;
+
 	p->upre_3bytes = ((p->upre_3bytes << 8) | p->buf[i]) & 0x00ffffff;
-	if (p->upre_3bytes < 4 && demulate_enable) {
-		p->uclear_bits = (p->uclear_bits << 6) | (p->buf[i] >> 2);
+	if (p->upre_3bytes == 2 && demulate_enable) {
+		p->uclear_bits <<= 6;
 		p->iclear_bitsnum += 6;
 		stat_bits_ptr->emulate_bits += 2;
 	} else {
@@ -2481,36 +2478,16 @@ int clear_nextbyte(struct inputstream_s *p)
 	return 0;
 }
 
-/*
- *************************************************************************
- * Function:
- * Input:
- * Output:
- * Return:  0 : OK
- -1 : arrive at stream end
- -2 : meet another start code
- * Attention:
- *************************************************************************
- */
-int read_n_bit(struct inputstream_s *p, int n, int *v)
+static int read_n_bit(struct inputstream_s *p, int n, int *v)
 {
-	int r;
-	unsigned int t;
-
 	while (n > p->iclear_bitsnum) {
-		r = clear_nextbyte(p);
-		if (r) {
-			if (r == -1) {
-				if (p->ibuf_bytesnum - p->ibyte_position > 0)
-					break;
-			}
-			return r;
-		}
+		int ret = clear_nextbyte(p);
+
+		if (ret)
+			return ret;
 	}
-	t = p->uclear_bits;
-	r = 32 - p->iclear_bitsnum;
-	*v = (t << r) >> (32 - n);
 	p->iclear_bitsnum -= n;
+	*v = (p->uclear_bits >> p->iclear_bitsnum) & ((1U << n) - 1);
 	return 0;
 }
 
@@ -2530,19 +2507,22 @@ void open_irabs(struct inputstream_s *p)
 	p->ibits_count = 0;
 	p->upre_3bytes = 0;
 
-	bitstream_buf_used = 0;
-	bitstream_read_ptr = (src_start - 16) & 0xfffffff0;
+	bitstream_read_ptr = round_down(src_start, 16);
+	if (bitstream_read_ptr < vld_mem_start_addr + 16)
+		bitstream_read_ptr += vld_mem_ring_size;
+	bitstream_read_ptr -= 16;
 
 #ifdef AVSP_LONG_CABAC
 	tmp_buf_count = 0;
 	tmp_buf_wr_ptr = 0;
 	tmp_buf_rd_ptr = 0;
+	bitstream_bytes_read = 0;
 #endif
 
 }
 
-void move_bitstream(unsigned int move_from_addr, unsigned int move_to_addr,
-		int move_size)
+static int move_bitstream(unsigned int move_from_addr,
+		unsigned int move_to_addr, int move_size)
 {
 	int move_bytes_left = move_size;
 	unsigned int move_read_addr;
@@ -2550,38 +2530,63 @@ void move_bitstream(unsigned int move_from_addr, unsigned int move_to_addr,
 
 	int move_byte;
 	unsigned int data32;
+	int timeout;
 
-	while (move_from_addr > vld_mem_end_addr) {
-		move_from_addr = move_from_addr + vld_mem_start_addr
-				- vld_mem_end_addr - 8;
-	}
 	move_read_addr = move_from_addr;
 	while (move_bytes_left > 0) {
 		move_byte = move_bytes_left;
 		if (move_byte > 512)
 			move_byte = 512;
-		if ((move_read_addr + move_byte) > vld_mem_end_addr)
-			move_byte = (vld_mem_end_addr + 8) - move_read_addr;
+		move_byte = min_t(u32, move_byte, vld_mem_ring_size -
+			(move_read_addr - vld_mem_start_addr));
+		if (move_byte <= 0) {
+			transcoding_error_flag = 1;
+			return -EINVAL;
+		}
 
 		WRITE_VREG(LMEM_DMA_ADR, move_read_addr);
 		WRITE_VREG(LMEM_DMA_COUNT, move_byte / 2);
 		WRITE_VREG(LMEM_DMA_CTRL, 0xc200);
 
+		timeout = 100000;
 		data32 = 0x8000;
-		while (data32 & 0x8000)
+		while ((data32 & 0x8000) && --timeout > 0) {
+			cpu_relax();
 			data32 = READ_VREG(LMEM_DMA_CTRL);
+		}
+		if (data32 & 0x8000) {
+			pr_err_ratelimited("avsp_trans: LMEM DMA read timeout\n");
+			transcoding_error_flag = 1;
+			return -ETIMEDOUT;
+		}
 
 		WRITE_VREG(LMEM_DMA_ADR, move_write_addr);
 		WRITE_VREG(LMEM_DMA_COUNT, move_byte / 2);
 		WRITE_VREG(LMEM_DMA_CTRL, 0x8200);
 
+		timeout = 100000;
 		data32 = 0x8000;
-		while (data32 & 0x8000)
+		while ((data32 & 0x8000) && --timeout > 0) {
+			cpu_relax();
 			data32 = READ_VREG(LMEM_DMA_CTRL);
+		}
+		if (data32 & 0x8000) {
+			pr_err_ratelimited("avsp_trans: LMEM DMA write timeout\n");
+			transcoding_error_flag = 1;
+			return -ETIMEDOUT;
+		}
 
+		timeout = 100000;
 		data32 = 0x0fff;
-		while (data32 & 0x0fff)
+		while ((data32 & 0x0fff) && --timeout > 0) {
+			cpu_relax();
 			data32 = READ_VREG(WRRSP_LMEM);
+		}
+		if (data32 & 0x0fff) {
+			pr_err_ratelimited("avsp_trans: WRRSP_LMEM timeout\n");
+			transcoding_error_flag = 1;
+			return -ETIMEDOUT;
+		}
 
 #ifdef DUMP_DEBUG
 		if (avs_get_debug_flag() & STREAM_INFO_DUMP)
@@ -2596,6 +2601,7 @@ void move_bitstream(unsigned int move_from_addr, unsigned int move_to_addr,
 		move_bytes_left = move_bytes_left - move_byte;
 	}
 
+	return 0;
 }
 
 int read_bitstream(unsigned char *buf, int size)
@@ -2605,52 +2611,81 @@ int read_bitstream(unsigned char *buf, int size)
 #ifdef AVSP_LONG_CABAC
 
 	unsigned int *TMP_BUF_32 = (unsigned int *)bitstream_read_tmp;
+	u32 available, wp;
+	int fetch;
+
+	if (transcoding_error_flag || size <= 0 || size > SVA_STREAM_BUF_SIZE)
+		return 0;
 
 	if (tmp_buf_count < size) {
-		dma_sync_single_for_cpu(amports_get_dma_device(),
-				bitstream_read_tmp_phy, SVA_STREAM_BUF_SIZE,
-				DMA_FROM_DEVICE);
+		wp = READ_VREG(VLD_MEM_VIFIFO_WP);
+		if (wp == vld_mem_end_addr + 8)
+			wp = vld_mem_start_addr;
+		if (wp < vld_mem_start_addr ||
+		    wp - vld_mem_start_addr >= vld_mem_ring_size)
+			return 0;
+		available = wp >= bitstream_read_ptr ? wp - bitstream_read_ptr :
+			vld_mem_ring_size - (bitstream_read_ptr - wp);
+		available = min_t(u32, available,
+			MAX_CODED_FRAME_SIZE - bitstream_bytes_read - tmp_buf_count);
+		fetch = round_down(min_t(u32, available, SVA_STREAM_BUF_SIZE), 8);
+		if (fetch) {
+#ifndef BITSTREAM_READ_TMP_NO_CACHE
+			dma_sync_single_for_device(amports_get_dma_device(),
+					bitstream_read_tmp_phy, SVA_STREAM_BUF_SIZE,
+					DMA_FROM_DEVICE);
+#endif
 
-		move_bitstream(bitstream_read_ptr, bitstream_read_tmp_phy,
-				SVA_STREAM_BUF_SIZE);
+			if (move_bitstream(bitstream_read_ptr, bitstream_read_tmp_phy, fetch) < 0)
+				return 0;
 
-		for (i = 0; i < SVA_STREAM_BUF_SIZE / 8; i++) {
-			TMP_BUF[tmp_buf_wr_ptr++] =
-					(TMP_BUF_32[2 * i + 1] >> 24) & 0xff;
-			if (tmp_buf_wr_ptr >= (2 * SVA_STREAM_BUF_SIZE))
-				tmp_buf_wr_ptr = 0;
-			TMP_BUF[tmp_buf_wr_ptr++] =
-					(TMP_BUF_32[2 * i + 1] >> 16) & 0xff;
-			if (tmp_buf_wr_ptr >= (2 * SVA_STREAM_BUF_SIZE))
-				tmp_buf_wr_ptr = 0;
-			TMP_BUF[tmp_buf_wr_ptr++] = (TMP_BUF_32[2 * i + 1] >> 8)
-					& 0xff;
-			if (tmp_buf_wr_ptr >= (2 * SVA_STREAM_BUF_SIZE))
-				tmp_buf_wr_ptr = 0;
-			TMP_BUF[tmp_buf_wr_ptr++] = (TMP_BUF_32[2 * i + 1] >> 0)
-					& 0xff;
-			if (tmp_buf_wr_ptr >= (2 * SVA_STREAM_BUF_SIZE))
-				tmp_buf_wr_ptr = 0;
-			TMP_BUF[tmp_buf_wr_ptr++] =
-					(TMP_BUF_32[2 * i + 0] >> 24) & 0xff;
-			if (tmp_buf_wr_ptr >= (2 * SVA_STREAM_BUF_SIZE))
-				tmp_buf_wr_ptr = 0;
-			TMP_BUF[tmp_buf_wr_ptr++] =
-					(TMP_BUF_32[2 * i + 0] >> 16) & 0xff;
-			if (tmp_buf_wr_ptr >= (2 * SVA_STREAM_BUF_SIZE))
-				tmp_buf_wr_ptr = 0;
-			TMP_BUF[tmp_buf_wr_ptr++] = (TMP_BUF_32[2 * i + 0] >> 8)
-					& 0xff;
-			if (tmp_buf_wr_ptr >= (2 * SVA_STREAM_BUF_SIZE))
-				tmp_buf_wr_ptr = 0;
-			TMP_BUF[tmp_buf_wr_ptr++] = (TMP_BUF_32[2 * i + 0] >> 0)
-					& 0xff;
-			if (tmp_buf_wr_ptr >= (2 * SVA_STREAM_BUF_SIZE))
-				tmp_buf_wr_ptr = 0;
+#ifndef BITSTREAM_READ_TMP_NO_CACHE
+			dma_sync_single_for_cpu(amports_get_dma_device(),
+					bitstream_read_tmp_phy, SVA_STREAM_BUF_SIZE,
+					DMA_FROM_DEVICE);
+#endif
+
+			for (i = 0; i < fetch / 8; i++) {
+				TMP_BUF[tmp_buf_wr_ptr++] =
+						(TMP_BUF_32[2 * i + 1] >> 24) & 0xff;
+				if (tmp_buf_wr_ptr >= (2 * SVA_STREAM_BUF_SIZE))
+					tmp_buf_wr_ptr = 0;
+				TMP_BUF[tmp_buf_wr_ptr++] =
+						(TMP_BUF_32[2 * i + 1] >> 16) & 0xff;
+				if (tmp_buf_wr_ptr >= (2 * SVA_STREAM_BUF_SIZE))
+					tmp_buf_wr_ptr = 0;
+				TMP_BUF[tmp_buf_wr_ptr++] = (TMP_BUF_32[2 * i + 1] >> 8)
+						& 0xff;
+				if (tmp_buf_wr_ptr >= (2 * SVA_STREAM_BUF_SIZE))
+					tmp_buf_wr_ptr = 0;
+				TMP_BUF[tmp_buf_wr_ptr++] = (TMP_BUF_32[2 * i + 1] >> 0)
+						& 0xff;
+				if (tmp_buf_wr_ptr >= (2 * SVA_STREAM_BUF_SIZE))
+					tmp_buf_wr_ptr = 0;
+				TMP_BUF[tmp_buf_wr_ptr++] =
+						(TMP_BUF_32[2 * i + 0] >> 24) & 0xff;
+				if (tmp_buf_wr_ptr >= (2 * SVA_STREAM_BUF_SIZE))
+					tmp_buf_wr_ptr = 0;
+				TMP_BUF[tmp_buf_wr_ptr++] =
+						(TMP_BUF_32[2 * i + 0] >> 16) & 0xff;
+				if (tmp_buf_wr_ptr >= (2 * SVA_STREAM_BUF_SIZE))
+					tmp_buf_wr_ptr = 0;
+				TMP_BUF[tmp_buf_wr_ptr++] = (TMP_BUF_32[2 * i + 0] >> 8)
+						& 0xff;
+				if (tmp_buf_wr_ptr >= (2 * SVA_STREAM_BUF_SIZE))
+					tmp_buf_wr_ptr = 0;
+				TMP_BUF[tmp_buf_wr_ptr++] = (TMP_BUF_32[2 * i + 0] >> 0)
+						& 0xff;
+				if (tmp_buf_wr_ptr >= (2 * SVA_STREAM_BUF_SIZE))
+					tmp_buf_wr_ptr = 0;
+			}
+			tmp_buf_count += fetch;
+			bitstream_read_ptr += fetch;
+			if (bitstream_read_ptr > vld_mem_end_addr)
+				bitstream_read_ptr -= vld_mem_ring_size;
 		}
-		tmp_buf_count = tmp_buf_count + SVA_STREAM_BUF_SIZE;
-		bitstream_read_ptr = bitstream_read_ptr + SVA_STREAM_BUF_SIZE;
 	}
+	size = min(size, tmp_buf_count);
 
 #ifdef DUMP_DEBUG
 	if (avs_get_debug_flag() & STREAM_INFO_DUMP)
@@ -2663,6 +2698,7 @@ int read_bitstream(unsigned char *buf, int size)
 			tmp_buf_rd_ptr = 0;
 	}
 	tmp_buf_count = tmp_buf_count - size;
+	bitstream_bytes_read += size;
 
 #else
 	for (i = 0; i < size; i++)
@@ -2673,63 +2709,16 @@ int read_bitstream(unsigned char *buf, int size)
 	return size;
 }
 
-int next_startcode(struct inputstream_s *p)
+static int next_startcode(struct inputstream_s *p)
 {
-	int i, m;
-	unsigned char a = 0, b = 0;
+	for (;;) {
+		int i;
 
-	m = 0;
-
-	while (1) {
-		if (p->ibyte_position >= p->ibuf_bytesnum - 2) {
-			m = p->ibuf_bytesnum - p->ibyte_position;
-			if (m < 0)
-				return -2;
-			if (m == 1)
-				b = p->buf[p->ibyte_position + 1];
-			if (m == 2) {
-				b = p->buf[p->ibyte_position + 1];
-				a = p->buf[p->ibyte_position];
-			}
-			p->ibuf_bytesnum = read_bitstream(p->buf,
-					SVA_STREAM_BUF_SIZE);
-			p->ibyte_position = 0;
-			bitstream_buf_used++;
-		}
-
-		if (p->ibuf_bytesnum + m < 3)
+		if (p->ibuf_bytesnum - p->ibyte_position < 3 && refill_input(p) < 3)
 			return -1;
 
-		if (m == 1 && b == 0 && p->buf[0] == 0 && p->buf[1] == 1) {
-			p->ibyte_position = 2;
-			p->iclear_bitsnum = 0;
-			p->istuff_bitsnum = 0;
-			p->ibits_count += 24;
-			p->upre_3bytes = 1;
-			return 0;
-		}
-
-		if (m == 2 && b == 0 && a == 0 && p->buf[0] == 1) {
-			p->ibyte_position = 1;
-			p->iclear_bitsnum = 0;
-			p->istuff_bitsnum = 0;
-			p->ibits_count += 24;
-			p->upre_3bytes = 1;
-			return 0;
-		}
-
-		if (m == 2 && b == 0 && p->buf[0] == 0 && p->buf[1] == 1) {
-			p->ibyte_position = 2;
-			p->iclear_bitsnum = 0;
-			p->istuff_bitsnum = 0;
-			p->ibits_count += 24;
-			p->upre_3bytes = 1;
-			return 0;
-		}
-
 		for (i = p->ibyte_position; i < p->ibuf_bytesnum - 2; i++) {
-			if (p->buf[i] == 0 && p->buf[i + 1] == 0
-					&& p->buf[i + 2] == 1) {
+			if (!p->buf[i] && !p->buf[i + 1] && p->buf[i + 2] == 1) {
 				p->ibyte_position = i + 3;
 				p->iclear_bitsnum = 0;
 				p->istuff_bitsnum = 0;
@@ -2755,17 +2744,20 @@ int get_oneunit(char *buf, int *startcodepos, int *length)
 					"\narrive at stream end and start code is not found!");
 		if (i == -2)
 			io_printf("\np->ibyte_position error!");
-
+		*length = 0;
+		return -1;
 	}
-	startcode_offset =
-			p_irabs->ibyte_position
-					- 3 + (bitstream_buf_used-1)
-					* SVA_STREAM_BUF_SIZE;
+	startcode_offset = bitstream_bytes_read - p_irabs->ibuf_bytesnum +
+		p_irabs->ibyte_position - 3;
 	buf[0] = 0;
 	buf[1] = 0;
 	buf[2] = 1;
 	*startcodepos = 3;
 	i = read_n_bit(p_irabs, 8, &j);
+	if (i < 0) {
+		*length = 0;
+		return -1;
+	}
 	buf[3] = (char)j;
 
 	check_type(buf[3]);
@@ -2779,8 +2771,10 @@ int get_oneunit(char *buf, int *startcodepos, int *length)
 		if (i < 0)
 			break;
 		buf[k++] = (char)j;
-		if (k >= (MAX_CODED_FRAME_SIZE - 1))
-			break;
+		if (k >= MAX_CODED_FRAME_SIZE - 1) {
+			transcoding_error_flag = 1;
+			return -1;
+		}
 	}
 	if (p_irabs->iclear_bitsnum > 0) {
 		int shift;
@@ -2810,6 +2804,10 @@ int header(void)
 	buf = &tmp_buf[0];
 	while (1) {
 		start_codeposition = get_oneunit(buf, &startcodepos, &length);
+		if (start_codeposition <= 0) {
+			transcoding_error_flag = 1;
+			return -EOS;
+		}
 
 		switch (buf[startcodepos]) {
 		case SEQUENCE_HEADER_CODE:
@@ -2886,7 +2884,8 @@ int header(void)
 				== 1
 				&& !img->no_forward_reference))) {
 				break;
-			} else if (buf[startcodepos] >= SLICE_START_CODE_MIN) {
+			} else if (buf[startcodepos] >= SLICE_START_CODE_MIN &&
+				   buf[startcodepos] <= SLICE_START_CODE_MAX) {
 
 				first_slice_length = length;
 				first_slice_startpos = startcodepos;
@@ -3168,34 +3167,24 @@ int initial_decode(void)
 		return 0;
 	}
 
-	if (progressive_sequence) {
+	{
+		int ipred_rows = img->width / B8_SIZE * 2 + 4;
+		int ipred_cols = img_height / B8_SIZE * 2 + 4;
 		int size;
-		size = get_mem2Dint(&(img->ipredmode),
-				img->width / B8_SIZE * 2 + 4,
-				vertical_size / B8_SIZE * 2 + 4);
+
+		size = get_mem2Dint(&(img->ipredmode), ipred_rows, ipred_cols);
 		if (size == -1)
 			return 0;
 
 		memory_size += size;
-	} else {
-		int size;
-		size = get_mem2Dint(&(img->ipredmode),
-				img->width / B8_SIZE * 2 + 4,
-				(vertical_size + 32) / (2 * B8_SIZE) * 4 + 4);
-		if (size == -1)
-			return 0;
-
-		memory_size += size;
-	}
-
-	for (i = 0; i < img->width / (B8_SIZE) * 2 + 4; i++) {
-		for (j = 0; j < img->height / (B8_SIZE) * 2 + 4; j++)
-			img->ipredmode[i][j] = -1;
+		for (i = 0; i < ipred_rows; i++) {
+			for (j = 0; j < ipred_cols; j++)
+				img->ipredmode[i][j] = -1;
+		}
 	}
 
 	init(img);
 	img->number = 0;
-	img->type = I_IMG;
 	img->imgtr_last_p = 0;
 	img->imgtr_next_p = 0;
 
@@ -3219,12 +3208,19 @@ void aec_new_slice(void)
 
 void arideco_start_decoding(struct decoding_environment_s *dep,
 	unsigned char *cpixcode,
-		int firstbyte, int *cpixcode_len, int slice_type)
+		int firstbyte, int *cpixcode_len, int slice_type,
+		int max_len)
 {
 
 	dcodestrm = cpixcode;
 	dcodestrm_len = cpixcode_len;
 	*dcodestrm_len = firstbyte;
+	if (max_len < 0)
+		dcodestrm_max_len = 0;
+	else if (max_len > MAX_CODED_FRAME_SIZE)
+		dcodestrm_max_len = MAX_CODED_FRAME_SIZE;
+	else
+		dcodestrm_max_len = max_len;
 
 	s1 = 0;
 	t1 = QUARTER - 1;
@@ -3245,7 +3241,7 @@ void arideco_start_decoding(struct decoding_environment_s *dep,
 		}
 	}
 
-	while (value_t < QUARTER) {
+	while (value_t < QUARTER && !transcoding_error_flag) {
 		if (--dbits_to_go < 0)
 			get_byte();
 
@@ -3898,6 +3894,8 @@ void readrunlevel_aec_ref(struct syntaxelement *se, struct img_par *img,
 	int run, level, abslevel, symbol;
 	int sign;
 
+	se->value1 = 0;
+	se->value2 = 0;
 	if (dct_pairs < 0) {
 		struct bi_context_type_s (*primary)[NUM_MAP_CTX];
 		struct bi_context_type_s *pctx;
@@ -3950,8 +3948,11 @@ void readrunlevel_aec_ref(struct syntaxelement *se, struct img_par *img,
 
 			ctx = 1;
 			symbol = 0;
-			while (biari_decode_symbol(dep_dp, pctx + ctx) == 0) {
-				symbol += 1;
+			while (!transcoding_error_flag && biari_decode_symbol(dep_dp, pctx + ctx) == 0) {
+				if (++symbol >= 2048) {
+					transcoding_error_flag = 1;
+					return;
+				}
 				ctx++;
 				if (ctx >= 2)
 					ctx = 2;
@@ -3975,9 +3976,12 @@ void readrunlevel_aec_ref(struct syntaxelement *se, struct img_par *img,
 				offset = 6;
 			symbol = 0;
 			ctx = 0;
-			while (biari_decode_symbol(dep_dp, pctx + ctx + offset)
-					== 0) {
-				symbol += 1;
+			while (!transcoding_error_flag &&
+			       biari_decode_symbol(dep_dp, pctx + ctx + offset) == 0) {
+				if (++symbol >= 64) {
+					transcoding_error_flag = 1;
+					return;
+				}
 				ctx++;
 				if (ctx >= 1)
 					ctx = 1;
@@ -4801,6 +4805,8 @@ int read_one_macroblock(struct img_par *img)
 	}
 
 	read_cbpandcoeffsfrom_nal(img);
+	if (transcoding_error_flag)
+		return -1;
 	return DECODE_MB;
 }
 
@@ -4846,11 +4852,14 @@ void main(void)
 	int ret;
 
 	int byte_startposition;
-	int aec_mb_stuffing_bit;
 	struct slice_s *currslice;
 #ifdef PERFORMANCE_DEBUG
 	pr_info("enter %s\r\n", __func__);
 #endif
+	if (!es_write_addr_virt || !bitstream_read_tmp || !avsp_heap_adr) {
+		pr_err_ratelimited("avsp_trans: cabac buffers not ready\n");
+		return -1;
+	}
 	transcoding_error_flag = 0;
 	ret = 0;
 	es_buf = es_write_addr_virt;
@@ -4899,8 +4908,10 @@ void main(void)
 	data32 = READ_VREG(LONG_CABAC_PIC_SIZE);
 	horizontal_size = (data32 >> 0) & 0xffff;
 	vertical_size = (data32 >> 16) & 0xffff;
-	if (horizontal_size * vertical_size > 1920 * 1080) {
-		io_printf("pic size check failed: width = %d, height = %d\n",
+	if (!horizontal_size || !vertical_size || img->type > I_IMG ||
+	    (progressive_sequence && !img->picture_structure) ||
+	    horizontal_size > 1920 || vertical_size > 1088) {
+		pr_err_ratelimited("pic size check failed: width = %d, height = %d\n",
 			horizontal_size, vertical_size);
 		ret = -1;
 		goto End;
@@ -4908,6 +4919,14 @@ void main(void)
 
 	vld_mem_start_addr = READ_VREG(VLD_MEM_VIFIFO_START_PTR);
 	vld_mem_end_addr = READ_VREG(VLD_MEM_VIFIFO_END_PTR);
+	if (vld_mem_end_addr < vld_mem_start_addr || vld_mem_end_addr > U32_MAX - 8 ||
+	    ((vld_mem_start_addr | vld_mem_end_addr) & 7) ||
+	    src_start < vld_mem_start_addr || src_start >= vld_mem_end_addr + 8 ||
+	    vld_mem_end_addr - vld_mem_start_addr < 32) {
+		ret = -EINVAL;
+		goto End;
+	}
+	vld_mem_ring_size = vld_mem_end_addr - vld_mem_start_addr + 8;
 
 #else
 	progressive_sequence = 0;
@@ -4978,7 +4997,7 @@ void main(void)
 
 
 	if (initial_decode() == 0) {
-		io_printf("initial_decode failed\n");
+		pr_err_ratelimited("avsp_trans: initial_decode failed\n");
 		ret = -1;
 		goto End;
 	}
@@ -4987,9 +5006,21 @@ void main(void)
 
 	current_header = header();
 	io_printf("[LONG CABAC] header Return : %d\n", current_header);
+	if (current_header != SOP || transcoding_error_flag) {
+		pr_err_ratelimited("avsp_trans: header failed (%d)\n",
+			current_header);
+		ret = -1;
+		goto End;
+	}
 
 	tmp = slice_header(temp_slice_buf, first_slice_startpos,
 			first_slice_length);
+	if (tmp < 0 || transcoding_error_flag) {
+		pr_err_ratelimited("avsp_trans: slice_header failed (%d)\n",
+			tmp);
+		ret = -1;
+		goto End;
+	}
 
 	init_contexts(img);
 	aec_new_slice();
@@ -5010,21 +5041,34 @@ void main(void)
 
 	arideco_start_decoding(&img->current_slice->part_arr[0].de_aec,
 			curr_stream->stream_buffer, (byte_startposition),
-			&(curr_stream->read_len), img->type);
+			&(curr_stream->read_len), img->type,
+			curr_stream->bitstream_length);
+	if (transcoding_error_flag) {
+		pr_err_ratelimited("avsp_trans: arideco init failed\n");
+		ret = -1;
+		goto End;
+	}
 
-	img->current_mb_nr = 0;
+	img->current_mb_nr = tmp % img->pic_size_inmbs;
 	total_mb_count = 0;
-	while (img->current_mb_nr < img->pic_size_inmbs)
+	while (img->current_mb_nr < img->pic_size_inmbs) {
+		bool slice_done;
 
-	{
 		start_macroblock(img);
-		if (-1 == read_one_macroblock(img)) {
+		if (-1 == read_one_macroblock(img) || transcoding_error_flag) {
 			ret = -1;
-			pr_info("macroblock trans failed, exit\n");
+			pr_err_ratelimited("avsp_trans: macroblock trans failed, exit\n");
 			goto End;
 		}
-		if (img->cod_counter <= 0)
-			aec_mb_stuffing_bit = aec_startcode_follows(img, 1);
+		slice_done = img->cod_counter <= 0 && aec_startcode_follows(img, 1);
+
+		if (transcoding_error_flag) {
+			ret = -1;
+			pr_err_ratelimited("avsp_trans: aec bitstream overrun, exit\n");
+			goto End;
+		}
+		if (slice_done)
+			break;
 		img->current_mb_nr++;
 	}
 
@@ -5034,15 +5078,14 @@ void main(void)
 #ifdef AVSP_LONG_CABAC
 	push_es(0xff, 64);
 	if (es_buf_is_overflow) {
-		io_printf("fatal error: es_buf_is_overflow\n");
+		pr_err_ratelimited("fatal error: es_buf_is_overflow\n");
 		ret = -1;
 		goto End;
 	}
 
-	if (transcoding_error_flag == 0) {
+	if (transcoding_error_flag == 0 && es_ptr > 0) {
 #if 1
-		dma_sync_single_for_device(amports_get_dma_device(),
-			es_write_addr_phy,
+		codec_mm_dma_flush(es_write_addr_virt,
 			es_ptr, DMA_TO_DEVICE);
 
 		wmb(); /**/
@@ -5054,7 +5097,8 @@ void main(void)
 
 End:
 #ifdef AVSP_LONG_CABAC
-	WRITE_VREG(LONG_CABAC_REQ, 0);
+	if (!ret)
+		WRITE_VREG(LONG_CABAC_REQ, 0);
 #endif
 	local_heap_uninit();
 #ifdef PERFORMANCE_DEBUG

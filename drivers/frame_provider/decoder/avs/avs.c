@@ -15,6 +15,7 @@
  *
  */
 #include <linux/kernel.h>
+#include <linux/math64.h>
 #include <linux/types.h>
 #include <linux/errno.h>
 #include <linux/interrupt.h>
@@ -37,6 +38,7 @@
 #include <linux/amlogic/media/codec_mm/codec_mm.h>
 #include <linux/slab.h>
 #include "avs.h"
+#include "avs_frame.h"
 #include <linux/amlogic/media/codec_mm/configs.h>
 #include "../utils/decoder_mmu_box.h"
 #include "../utils/decoder_bmmu_box.h"
@@ -95,7 +97,7 @@
 
 
 #define DEC_CONTROL_FLAG_FORCE_2500_1080P_INTERLACE 0x0001
-static u32 dec_control = DEC_CONTROL_FLAG_FORCE_2500_1080P_INTERLACE;
+static u32 dec_control;
 
 
 #define VPP_VD1_POSTBLEND       (1 << 10)
@@ -108,7 +110,12 @@ firmware_sel
     1: not use avsp_trans long cabac ucode
 ********************************/
 static int firmware_sel;
-static int disable_longcabac_trans = 1;
+static int active_firmware_sel = 1;
+static int disable_longcabac_trans;
+static atomic_t avs_stopping = ATOMIC_INIT(0);
+#ifdef AVSP_LONG_CABAC
+static bool long_cabac_work_init;
+#endif
 
 static int support_user_data = 1;
 
@@ -175,10 +182,11 @@ static u32 buf_size = 32 * 1024 * 1024;
 static u32 buf_offset;
 static u32 avi_flag;
 static u32 vavs_ratio;
+static u32 ratio_control;
 static u32 pic_type;
 static u32 pts_by_offset = 1;
 static u32 total_frame;
-static u32 next_pts;
+static struct avs_pts next_pts;
 static unsigned char throw_pb_flag;
 #ifdef DEBUG_PTS
 static u32 pts_hit, pts_missed, pts_i_hit, pts_i_missed;
@@ -248,10 +256,8 @@ static const u32 frame_rate_tab[16] = {
 	96000 / 24, 96000 / 24, 96000 / 24
 };
 
-static void set_frame_info(struct vframe_s *vf, unsigned int *duration)
+static int set_frame_info(struct vframe_s *vf, unsigned int *duration)
 {
-	int ar = 0;
-
 	unsigned int pixel_ratio = READ_VREG(AVS_PIC_RATIO);
 #ifndef USE_AVS_SEQ_INFO
 	if (vavs_amstream_dec_info.width > 0
@@ -280,37 +286,18 @@ static void set_frame_info(struct vframe_s *vf, unsigned int *duration)
 		schedule_work(&notify_work);
 	}
 
-	if (vavs_ratio == 0) {
-		/* always stretch to 16:9 */
-		vf->ratio_control |= (0x90 <<
-				DISP_RATIO_ASPECT_RATIO_BIT);
-	} else {
-		switch (pixel_ratio) {
-		case 1:
-			ar = (vf->height * vavs_ratio) / vf->width;
-			break;
-		case 2:
-			ar = (vf->height * 3 * vavs_ratio) / (vf->width * 4);
-			break;
-		case 3:
-			ar = (vf->height * 9 * vavs_ratio) / (vf->width * 16);
-			break;
-		case 4:
-			ar = (vf->height * 100 * vavs_ratio) / (vf->width *
-					221);
-			break;
-		default:
-			ar = (vf->height * vavs_ratio) / vf->width;
-			break;
-		}
+	if (!vf->width || !vf->height ||
+	    vf->width > 1920 || vf->height > 1088) {
+		ratio_control = 0;
+		return -EINVAL;
 	}
 
-	ar = min(ar, DISP_RATIO_ASPECT_RATIO_MAX);
-
-	vf->ratio_control = (ar << DISP_RATIO_ASPECT_RATIO_BIT);
-	/*vf->ratio_control |= DISP_RATIO_FORCECONFIG | DISP_RATIO_KEEPRATIO; */
+	avs_set_ratio(vf, pixel_ratio, vavs_ratio);
+	ratio_control = vf->ratio_control;
 
 	vf->flag = 0;
+	vf->timestamp = 0;
+	return 0;
 }
 
 
@@ -428,6 +415,13 @@ static void vavs_isr(void)
 	bool force_interlaced_frame = false;
 	unsigned int pts, pts_valid = 0, offset = 0;
 	u64 pts_us64;
+	struct avs_pts checked = {};
+	bool interlaced;
+
+	if (atomic_read(&avs_stopping) || READ_ONCE(recover_flag)) {
+		WRITE_VREG(ASSIST_MBOX1_CLR_REG, 1);
+		return IRQ_HANDLED;
+	}
 	if (debug_flag & AVS_DEBUG_UCODE) {
 		if (READ_VREG(AV_SCRATCH_E) != 0) {
 			pr_info("dbg%x: %x\n", READ_VREG(AV_SCRATCH_E),
@@ -436,13 +430,15 @@ static void vavs_isr(void)
 		}
 	}
 #ifdef AVSP_LONG_CABAC
-	if (firmware_sel == 0 && READ_VREG(LONG_CABAC_REQ)) {
+	if (active_firmware_sel == 0 && (READ_VREG(LONG_CABAC_REQ) & 1)) {
 #ifdef PERFORMANCE_DEBUG
 		pr_info("%s:schedule long_cabac_wd_work\r\n", __func__);
 #endif
-		pr_info("schedule long_cabac_wd_work and requested from %d\n",
-			(READ_VREG(LONG_CABAC_REQ) >> 8)&0xFF);
-		schedule_work(&long_cabac_wd_work);
+		if (debug_flag & AVS_DEBUG_PRINT)
+			pr_info("schedule long_cabac_wd_work and requested from %d\n",
+				(READ_VREG(LONG_CABAC_REQ) >> 8) & 0xFF);
+		if (!atomic_read(&avs_stopping) && long_cabac_work_init)
+			schedule_work(&long_cabac_wd_work);
 	}
 #endif
 
@@ -462,6 +458,7 @@ static void vavs_isr(void)
 				&frame_size,
 				0, &pts_us64) == 0) {
 				pts_valid = 1;
+				checked = (struct avs_pts){ pts, pts_us64, true };
 #ifdef DEBUG_PTS
 				pts_hit++;
 #endif
@@ -473,7 +470,7 @@ static void vavs_isr(void)
 		}
 
 		repeat_count = READ_VREG(AVS_REPEAT_COUNT);
-		if (firmware_sel == 0)
+		if (active_firmware_sel == 0)
 			buffer_index =
 				((reg & 0x7) +
 				(((reg >> 8) & 0x3) << 3) - 1) & 0x1f;
@@ -499,14 +496,23 @@ static void vavs_isr(void)
 			force_interlaced_frame = true;
 		}
 
-		if (throw_pb_flag && picture_type != I_PICTURE) {
+		interlaced = (reg & INTERLACE_FLAG) || force_interlaced_frame;
+		if (buffer_index >= vf_buf_num_used) {
+			pr_err_ratelimited("%s: invalid buffer_index %u (max %u)\n",
+				__func__, buffer_index, vf_buf_num_used);
+		} else if (throw_pb_flag && picture_type != I_PICTURE) {
 
 			if (debug_flag & AVS_DEBUG_PRINT) {
 				pr_info("picture type %d throwed\n",
 					   picture_type);
 			}
 			WRITE_VREG(AVS_BUFFERIN, ~(1 << buffer_index));
-		} else if (reg & INTERLACE_FLAG || force_interlaced_frame) {	/* interlace */
+		} else if (kfifo_len(&newframe_q) < (interlaced ? 2 : 1)) {
+			WRITE_VREG(AVS_BUFFERIN, ~(1 << buffer_index));
+		} else if (interlaced) {
+			u32 total_dur, dur1, dur2;
+			struct avs_pts first;
+
 			throw_pb_flag = 0;
 
 			if (debug_flag & AVS_DEBUG_PRINT) {
@@ -519,47 +525,25 @@ static void vavs_isr(void)
 				("fatal error, no available buffer slot.");
 				return IRQ_HANDLED;
 			}
-			set_frame_info(vf, &dur);
+			if (set_frame_info(vf, &dur) < 0) {
+				vf->index = vf_buf_num_used;
+				kfifo_put(&newframe_q,
+					  (const struct vframe_s *)vf);
+				WRITE_VREG(AVS_BUFFERIN, ~(1 << buffer_index));
+				WRITE_VREG(AVS_BUFFEROUT, 0);
+				WRITE_VREG(ASSIST_MBOX1_CLR_REG, 1);
+				return IRQ_HANDLED;
+			}
 			vf->bufWidth = 1920;
 			pic_type = 2;
-			if ((picture_type == I_PICTURE) && pts_valid) {
-				vf->pts = pts;
-				vf->pts_us64 = pts_us64;
-				if ((repeat_count > 1) && avi_flag) {
-					/* next_pts = pts +
-					 *   (vavs_amstream_dec_info.rate *
-					 *   repeat_count >> 1)*15/16;
-					 */
-					next_pts =
-						pts +
-						(dur * repeat_count >> 1) *
-						15 / 16;
-				} else
-					next_pts = 0;
-			} else {
-				vf->pts = next_pts;
-				if (vf->pts == 0) {
-					vf->pts_us64 = 0;
-				}
-				if ((repeat_count > 1) && avi_flag) {
-					/* vf->duration =
-					 *   vavs_amstream_dec_info.rate *
-					 *   repeat_count >> 1;
-					 */
-					vf->duration = dur * repeat_count >> 1;
-					if (next_pts != 0) {
-						next_pts +=
-							((vf->duration) -
-							 ((vf->duration) >> 4));
-					}
-				} else {
-					/* vf->duration =
-					 *   vavs_amstream_dec_info.rate >> 1;
-					 */
-					vf->duration = dur >> 1;
-					next_pts = 0;
-				}
-			}
+			total_dur = ((repeat_count > 1) && avi_flag)
+				? (dur * repeat_count) : dur;
+			dur1 = total_dur >> 1;
+			dur2 = total_dur - dur1;
+			vf->duration = dur1;
+			first = avs_stream_pts(&next_pts, checked, (repeat_count > 1) && avi_flag,
+				picture_type == I_PICTURE, dur1);
+			avs_set_pts(vf, first);
 			vf->signal_type = 0;
 			vf->index = buffer_index;
 			vf->duration_pulldown = 0;
@@ -583,10 +567,6 @@ static void vavs_isr(void)
 					   buffer_index, vf->canvas0Addr);
 			}
 
-			vf->pts = (pts_valid)?pts:0;
-			/*
-			*vf->pts_us64 = (pts_valid) ? pts_us64 : 0;
-			*/
 			vfbuf_use[buffer_index]++;
 			vf->mem_handle =
 				decoder_bmmu_box_get_mem_handle(
@@ -606,30 +586,12 @@ static void vavs_isr(void)
 						}
 			set_frame_info(vf, &dur);
 			vf->bufWidth = 1920;
-			if (force_interlaced_frame)
-				vf->pts = 0;
+			vf->duration = dur2;
+			if (!force_interlaced_frame)
+				avs_set_pts(vf, avs_advance_pts(first, dur1));
 			else
-			vf->pts = next_pts;
-			if (vf->pts == 0) {
-				vf->pts_us64 = 0;
-			}
-			if ((repeat_count > 1) && avi_flag) {
-				/* vf->duration = vavs_amstream_dec_info.rate *
-				 *   repeat_count >> 1;
-				 */
-				vf->duration = dur * repeat_count >> 1;
-				if (next_pts != 0) {
-					next_pts +=
-						((vf->duration) -
-						 ((vf->duration) >> 4));
-				}
-			} else {
-				/* vf->duration = vavs_amstream_dec_info.rate
-				 *   >> 1;
-				 */
-				vf->duration = dur >> 1;
-				next_pts = 0;
-			}
+				avs_set_pts(vf, (struct avs_pts){});
+			next_pts = avs_advance_pts(next_pts, dur2);
 			vf->signal_type = 0;
 			vf->index = buffer_index;
 			vf->duration_pulldown = 0;
@@ -647,7 +609,6 @@ static void vavs_isr(void)
 			vf->canvas0Addr = vf->canvas1Addr =
 				index2canvas(buffer_index);
 			vf->type_original = vf->type;
-			vf->pts_us64 = 0;
 			vfbuf_use[buffer_index]++;
 			vf->mem_handle =
 				decoder_bmmu_box_get_mem_handle(
@@ -661,6 +622,8 @@ static void vavs_isr(void)
 					NULL);
 			total_frame++;
 		} else {	/* progressive */
+			u32 total_dur;
+
 			throw_pb_flag = 0;
 
 			if (debug_flag & AVS_DEBUG_PRINT) {
@@ -672,46 +635,23 @@ static void vavs_isr(void)
 				("fatal error, no available buffer slot.");
 				return IRQ_HANDLED;
 			}
-			set_frame_info(vf, &dur);
+			if (set_frame_info(vf, &dur) < 0) {
+				vf->index = vf_buf_num_used;
+				kfifo_put(&newframe_q,
+					  (const struct vframe_s *)vf);
+				WRITE_VREG(AVS_BUFFERIN, ~(1 << buffer_index));
+				WRITE_VREG(AVS_BUFFEROUT, 0);
+				WRITE_VREG(ASSIST_MBOX1_CLR_REG, 1);
+				return IRQ_HANDLED;
+			}
 			vf->bufWidth = 1920;
 			pic_type = 1;
 
-			if ((picture_type == I_PICTURE) && pts_valid) {
-				vf->pts = pts;
-				if ((repeat_count > 1) && avi_flag) {
-					/* next_pts = pts +
-					 *   (vavs_amstream_dec_info.rate *
-					 *   repeat_count)*15/16;
-					 */
-					next_pts =
-						pts +
-						(dur * repeat_count) * 15 / 16;
-				} else
-					next_pts = 0;
-			} else {
-				vf->pts = next_pts;
-				if (vf->pts == 0) {
-					vf->pts_us64 = 0;
-				}
-				if ((repeat_count > 1) && avi_flag) {
-					/* vf->duration =
-					 *   vavs_amstream_dec_info.rate *
-					 *   repeat_count;
-					 */
-					vf->duration = dur * repeat_count;
-					if (next_pts != 0) {
-						next_pts +=
-							((vf->duration) -
-							 ((vf->duration) >> 4));
-					}
-				} else {
-					/* vf->duration =
-					 *   vavs_amstream_dec_info.rate;
-					 */
-					vf->duration = dur;
-					next_pts = 0;
-				}
-			}
+			total_dur = ((repeat_count > 1) && avi_flag)
+				? (dur * repeat_count) : dur;
+			vf->duration = total_dur;
+			avs_set_pts(vf, avs_stream_pts(&next_pts, checked,
+				(repeat_count > 1) && avi_flag, picture_type == I_PICTURE, total_dur));
 			vf->signal_type = 0;
 			vf->index = buffer_index;
 			vf->duration_pulldown = 0;
@@ -722,10 +662,6 @@ static void vavs_isr(void)
 			vf->canvas0Addr = vf->canvas1Addr =
 				index2canvas(buffer_index);
 			vf->type_original = vf->type;
-			vf->pts = (pts_valid)?pts:0;
-			/*
-			*vf->pts_us64 = (pts_valid) ? pts_us64 : 0;
-			*/
 			if (debug_flag & AVS_DEBUG_PRINT) {
 				pr_info("buffer_index %d, canvas addr %x\n",
 					   buffer_index, vf->canvas0Addr
@@ -782,7 +718,7 @@ static struct vframe_s *vavs_vf_peek(void *op_arg)
 {
 	struct vframe_s *vf;
 
-	if (recover_flag)
+	if (READ_ONCE(recover_flag))
 		return NULL;
 
 	if (kfifo_peek(&display_q, &vf))
@@ -796,7 +732,7 @@ static struct vframe_s *vavs_vf_get(void *op_arg)
 {
 	struct vframe_s *vf;
 
-	if (recover_flag)
+	if (READ_ONCE(recover_flag))
 		return NULL;
 
 	if (kfifo_get(&display_q, &vf))
@@ -809,9 +745,6 @@ static struct vframe_s *vavs_vf_get(void *op_arg)
 static void vavs_vf_put(struct vframe_s *vf, void *op_arg)
 {
 	int i;
-
-	if (recover_flag)
-		return;
 
 	for (i = 0; i < VF_POOL_SIZE; i++) {
 		if (vf == &cur_vfpool[i])
@@ -838,7 +771,7 @@ static int vavs_event_cb(int type, void *data, void *private_data)
 
 int vavs_dec_status(struct vdec_s *vdec, struct vdec_info *vstatus)
 {
-	if (!(stat & STAT_VDEC_RUN))
+	if (!(stat & (STAT_VDEC_RUN | DECODER_FATAL_ERROR_UNKNOWN)))
 		return -1;
 
 	vstatus->frame_width = frame_width;
@@ -859,6 +792,7 @@ int vavs_dec_status(struct vdec_s *vdec, struct vdec_info *vstatus)
 	vstatus->total_data = gvs->total_data;
 	vstatus->samp_cnt = gvs->samp_cnt;
 	vstatus->offset = gvs->offset;
+	vstatus->ratio_control = ratio_control;
 	snprintf(vstatus->vdec_name, sizeof(vstatus->vdec_name),
 		"%s", DRIVER_NAME);
 
@@ -886,11 +820,14 @@ static int vavs_canvas_init(void)
 	int i, ret;
 	u32 canvas_width, canvas_height;
 	u32 decbuf_size, decbuf_y_size, decbuf_uv_size;
+	u32 alloc_size;
 	unsigned long buf_start;
 	int need_alloc_buf_num;
 	u32 endian;
 
-	vf_buf_num_used = vf_buf_num;
+	if (!mm_blk_handle)
+		return -EINVAL;
+
 	if (buf_size <= 0x00400000) {
 		/* SD only */
 		canvas_width = 768;
@@ -908,24 +845,39 @@ static int vavs_canvas_init(void)
 	}
 
 #ifdef AVSP_LONG_CABAC
-	need_alloc_buf_num = vf_buf_num_used + 2;
-#else
-	need_alloc_buf_num = vf_buf_num_used + 1;
+	if (active_firmware_sel == 0)
+		need_alloc_buf_num = vf_buf_num_used + 2;
+	else
 #endif
-	for (i = 0; i < need_alloc_buf_num; i++) {
+		need_alloc_buf_num = vf_buf_num_used + 1;
 
-		if (i == (need_alloc_buf_num - 1))
-			decbuf_size = WORKSPACE_SIZE;
+	for (i = 0; i < need_alloc_buf_num; i++) {
 #ifdef AVSP_LONG_CABAC
-		else if (i == (need_alloc_buf_num - 2))
-			decbuf_size = WORKSPACE_SIZE_A;
+		if (active_firmware_sel == 0 && i == (need_alloc_buf_num - 2)) {
+			ret = decoder_bmmu_box_alloc_idx_wait(mm_blk_handle, i,
+					WORKSPACE_SIZE_A, -1,
+					CODEC_MM_FLAGS_DMA_CPU |
+					CODEC_MM_FLAGS_CMA_CLEAR |
+					CODEC_MM_FLAGS_FOR_VDECODER,
+					BMMU_ALLOC_FLAGS_WAITCLEAR);
+			if (ret < 0)
+				return ret;
+			buf_start = decoder_bmmu_box_get_phy_addr(
+					mm_blk_handle, i);
+			avsp_heap_adr = codec_mm_phys_to_virt(buf_start);
+			if (!avsp_heap_adr)
+				return -ENOMEM;
+			continue;
+		}
 #endif
+		alloc_size = (i == (need_alloc_buf_num - 1)) ?
+			WORKSPACE_SIZE : decbuf_size;
 		ret = decoder_bmmu_box_alloc_buf_phy(mm_blk_handle, i,
-				decbuf_size, DRIVER_NAME, &buf_start);
+				alloc_size, DRIVER_NAME, &buf_start);
 		if (ret < 0)
 			return ret;
 		if (i == (need_alloc_buf_num - 1)) {
-			if (firmware_sel == 1)
+			if (active_firmware_sel == 1)
 				buf_offset = buf_start -
 					RV_AI_BUFF_START_ADDR;
 			else
@@ -933,12 +885,6 @@ static int vavs_canvas_init(void)
 					LONG_CABAC_RV_AI_BUFF_START_ADDR;
 			continue;
 		}
-#ifdef AVSP_LONG_CABAC
-		else if (i == (need_alloc_buf_num - 2)) {
-			avsp_heap_adr = codec_mm_phys_to_virt(buf_start);
-			continue;
-		}
-#endif
 		if (vdec->canvas_mode == CANVAS_BLKMODE_LINEAR)
 			endian = 7;
 		else
@@ -983,9 +929,15 @@ static int vavs_canvas_init(void)
 	return 0;
 }
 
-void vavs_recover(void)
+static int vavs_recover(void)
 {
-	vavs_canvas_init();
+	int r;
+
+	r = vavs_canvas_init();
+	if (r < 0) {
+		pr_err("vavs_recover: canvas init failed (%d)\n", r);
+		return r;
+	}
 
 	WRITE_VREG(DOS_SW_RESET0, (1 << 7) | (1 << 6) | (1 << 4));
 	WRITE_VREG(DOS_SW_RESET0, 0);
@@ -998,7 +950,7 @@ void vavs_recover(void)
 	WRITE_VREG(DOS_SW_RESET0, (1 << 9) | (1 << 8));
 	WRITE_VREG(DOS_SW_RESET0, 0);
 	WRITE_VREG(AV_SCRATCH_H, 0);
-	if (firmware_sel == 1) {
+	if (active_firmware_sel == 1) {
 		WRITE_VREG(POWER_CTL_VLD, 0x10);
 		WRITE_VREG_BITS(VLD_MEM_VIFIFO_CONTROL, 2,
 			MEM_FIFO_CNT_BIT, 2);
@@ -1008,7 +960,7 @@ void vavs_recover(void)
 	}
 
 
-	if (firmware_sel == 0) {
+	if (active_firmware_sel == 0) {
 		/* fixed canvas index */
 		WRITE_VREG(AV_SCRATCH_0, canvas_base);
 		WRITE_VREG(AV_SCRATCH_1, vf_buf_num_used);
@@ -1057,7 +1009,7 @@ void vavs_recover(void)
 #endif
 
 #ifdef AVSP_LONG_CABAC
-	if (firmware_sel == 0) {
+	if (active_firmware_sel == 0) {
 		WRITE_VREG(LONG_CABAC_DES_ADDR, es_write_addr_phy);
 		WRITE_VREG(LONG_CABAC_REQ, 0);
 		WRITE_VREG(LONG_CABAC_PIC_SIZE, 0);
@@ -1073,6 +1025,7 @@ void vavs_recover(void)
 
 	WRITE_VREG(AV_SCRATCH_5, 0);
 
+	return 0;
 }
 
 static int vavs_prot_init(void)
@@ -1107,9 +1060,11 @@ static int vavs_prot_init(void)
 	/*************************************************************/
 
 	r = vavs_canvas_init();
+	if (r < 0)
+		return r;
 	WRITE_VREG(AV_SCRATCH_H, 0);
 #ifdef NV21
-		if (firmware_sel == 0) {
+		if (active_firmware_sel == 0) {
 			/* fixed canvas index */
 			WRITE_VREG(AV_SCRATCH_0, canvas_base);
 			WRITE_VREG(AV_SCRATCH_1, vf_buf_num_used);
@@ -1165,7 +1120,7 @@ static int vavs_prot_init(void)
 #endif
 
 #ifdef AVSP_LONG_CABAC
-	if (firmware_sel == 0) {
+	if (active_firmware_sel == 0) {
 		WRITE_VREG(LONG_CABAC_DES_ADDR, es_write_addr_phy);
 		WRITE_VREG(LONG_CABAC_REQ, 0);
 		WRITE_VREG(LONG_CABAC_PIC_SIZE, 0);
@@ -1183,15 +1138,12 @@ static int vavs_prot_init(void)
 	return r;
 }
 
-#ifdef AVSP_LONG_CABAC
-static unsigned char es_write_addr[MAX_CODED_FRAME_SIZE]  __aligned(64);
-#endif
 static void vavs_local_init(bool is_reset)
 {
 	int i;
 
-	is_reset = 0;
 	vavs_ratio = vavs_amstream_dec_info.ratio;
+	ratio_control = 0;
 
 	avi_flag = (unsigned long) vavs_amstream_dec_info.param;
 
@@ -1201,34 +1153,35 @@ static void vavs_local_init(bool is_reset)
 
 	total_frame = 0;
 	saved_resolution = 0;
-	next_pts = 0;
+	next_pts = (struct avs_pts){};
 
 #ifdef DEBUG_PTS
 	pts_hit = pts_missed = pts_i_hit = pts_i_missed = 0;
 #endif
 
-	if (!is_reset) {
-		INIT_KFIFO(display_q);
-		INIT_KFIFO(recycle_q);
-		INIT_KFIFO(newframe_q);
+	INIT_KFIFO(display_q);
+	INIT_KFIFO(recycle_q);
+	INIT_KFIFO(newframe_q);
 
-		for (i = 0; i < VF_POOL_SIZE; i++) {
-			const struct vframe_s *vf = &vfpool[i];
+	for (i = 0; i < VF_POOL_SIZE; i++) {
+		const struct vframe_s *vf = &vfpool[i];
 
-			vfpool[i].index = vf_buf_num;
-			vfpool[i].bufWidth = 1920;
-			kfifo_put(&newframe_q, vf);
-		}
-
-		for (i = 0; i < vf_buf_num; i++)
-			vfbuf_use[i] = 0;
+		vfpool[i].index = vf_buf_num_used;
+		vfpool[i].bufWidth = 1920;
+		kfifo_put(&newframe_q, vf);
 	}
+
+	for (i = 0; i < VF_BUF_NUM_MAX; i++)
+		vfbuf_use[i] = 0;
 
 	cur_vfpool = vfpool;
 
-	if (recover_flag == 1)
+	if (is_reset)
 		return;
 
+#ifdef AVSP_LONG_CABAC
+	avsp_heap_adr = NULL;
+#endif
 	if (mm_blk_handle) {
 		decoder_bmmu_box_free(mm_blk_handle);
 		mm_blk_handle = NULL;
@@ -1257,72 +1210,67 @@ static int vavs_vf_states(struct vframe_states *states, void *op_arg)
 	return 0;
 }
 
-#ifdef CONFIG_AMLOGIC_POST_PROCESS_MANAGER
-static void vavs_ppmgr_reset(void)
-{
-	vf_notify_receiver(PROVIDER_NAME, VFRAME_EVENT_PROVIDER_RESET, NULL);
-
-	vavs_local_init(true);
-
-	pr_info("vavs: vf_ppmgr_reset\n");
-}
-#endif
-
 static void vavs_local_reset(void)
 {
+	int r;
+
 	mutex_lock(&vavs_mutex);
-	//recover_flag = 1;
-	pr_info("error, local reset\n");
+	if (atomic_read(&avs_stopping))
+		goto out;
+
+	WRITE_ONCE(recover_flag, 1);
+	if (stat & STAT_TIMER_ARM) {
+		del_timer_sync(&recycle_timer);
+		stat &= ~STAT_TIMER_ARM;
+	}
+	WRITE_VREG(ASSIST_MBOX1_MASK, 0);
 	amvdec_stop();
+	stat &= ~STAT_VDEC_RUN;
+	if (stat & STAT_ISR_REG) {
+		vdec_free_irq(VDEC_IRQ_1, (void *)vavs_dec_id);
+		stat &= ~STAT_ISR_REG;
+	}
 	msleep(100);
+	if (atomic_read(&avs_stopping))
+		goto out;
+
 	vf_notify_receiver(PROVIDER_NAME, VFRAME_EVENT_PROVIDER_RESET, NULL);
 	vavs_local_init(true);
-	vavs_recover();
-
+	r = vavs_recover();
+	if (r < 0) {
+		pr_err("vavs: recovery failed (%d)\n", r);
+		stat |= DECODER_FATAL_ERROR_UNKNOWN;
+		goto out;
+	}
 
 	reset_userdata_fifo(1);
+	if (atomic_read(&avs_stopping))
+		goto out;
 
-
-	amvdec_start();
-	recover_flag = 0;
-#if 0
-	error_watchdog_count = 0;
-
-	pr_info("pc %x stream buf wp %x rp %x level %x\n",
-		READ_VREG(MPC_E),
-		READ_VREG(VLD_MEM_VIFIFO_WP),
-		READ_VREG(VLD_MEM_VIFIFO_RP),
-		READ_VREG(VLD_MEM_VIFIFO_LEVEL));
+#ifdef HANDLE_AVS_IRQ
+	r = vdec_request_irq(VDEC_IRQ_1, vavs_isr, "vavs-irq", (void *)vavs_dec_id);
+	if (r) {
+		pr_err("vavs: could not restore IRQ (%d)\n", r);
+		stat |= DECODER_FATAL_ERROR_UNKNOWN;
+		goto out;
+	}
+	stat |= STAT_ISR_REG;
 #endif
-
-
-
+	WRITE_ONCE(recover_flag, 0);
+	amvdec_start();
+	stat |= STAT_VDEC_RUN | STAT_TIMER_ARM;
+	mod_timer(&recycle_timer, jiffies + PUT_INTERVAL);
+out:
 	mutex_unlock(&vavs_mutex);
 }
 
 static struct work_struct fatal_error_wd_work;
 static struct work_struct notify_work;
 static atomic_t error_handler_run = ATOMIC_INIT(0);
+
 static void vavs_fatal_error_handler(struct work_struct *work)
 {
-	if (debug_flag & AVS_DEBUG_OLD_ERROR_HANDLE) {
-		mutex_lock(&vavs_mutex);
-		pr_info("vavs fatal error reset !\n");
-		amvdec_stop();
-#ifdef CONFIG_AMLOGIC_POST_PROCESS_MANAGER
-		vavs_ppmgr_reset();
-#else
-		vf_light_unreg_provider(&vavs_vf_prov);
-		vavs_local_init(true);
-		vf_reg_provider(&vavs_vf_prov);
-#endif
-		vavs_recover();
-		amvdec_start();
-		mutex_unlock(&vavs_mutex);
-	} else {
-		pr_info("avs fatal_error_handler\n");
-		vavs_local_reset();
-	}
+	vavs_local_reset();
 	atomic_set(&error_handler_run, 0);
 }
 
@@ -1339,22 +1287,29 @@ static void vavs_notify_work(struct work_struct *work)
 
 static void avs_set_clk(struct work_struct *work)
 {
-		int fps = 96000 / frame_dur;
+	int fps;
 
-		saved_resolution = frame_width * frame_height * fps;
-		if (firmware_sel == 0 &&
-			(debug_flag & AVS_DEBUG_USE_FULL_SPEED)) {
-			vdec_source_changed(VFORMAT_AVS,
-				4096, 2048, 60);
-		} else {
-			vdec_source_changed(VFORMAT_AVS,
+	if (frame_dur == 0)
+		return;
+
+	fps = 96000 / frame_dur;
+	saved_resolution = frame_width * frame_height * fps;
+	if (active_firmware_sel == 0 &&
+		(debug_flag & AVS_DEBUG_USE_FULL_SPEED)) {
+		vdec_source_changed(VFORMAT_AVS,
+			4096, 2048, 60);
+	} else {
+		vdec_source_changed(VFORMAT_AVS,
 			frame_width, frame_height, fps);
-		}
+	}
 }
 
 static void vavs_put_timer_func(unsigned long arg)
 {
 	struct timer_list *timer = (struct timer_list *)arg;
+
+	if (atomic_read(&avs_stopping) || READ_ONCE(recover_flag))
+		return;
 
 #ifndef HANDLE_AVS_IRQ
 	vavs_isr();
@@ -1381,7 +1336,8 @@ static void vavs_put_timer_func(unsigned long arg)
 				vavs_local_reset();
 			}
 #else
-			if (!atomic_read(&error_handler_run)) {
+			if (!atomic_read(&avs_stopping) &&
+			    !atomic_read(&error_handler_run)) {
 				atomic_set(&error_handler_run, 1);
 				pr_info("AVS_SOS_COUNT = %d\n",
 					READ_VREG(AVS_SOS_COUNT));
@@ -1431,23 +1387,22 @@ static void vavs_put_timer_func(unsigned long arg)
 		struct vframe_s *vf;
 
 		if (kfifo_get(&recycle_q, &vf)) {
-			if ((vf->index < vf_buf_num) &&
+			if ((vf->index < vf_buf_num_used) &&
 			 (--vfbuf_use[vf->index] == 0)) {
 				WRITE_VREG(AVS_BUFFERIN, ~(1 << vf->index));
-				vf->index = vf_buf_num;
+				vf->index = vf_buf_num_used;
 			}
 				kfifo_put(&newframe_q,
 						  (const struct vframe_s *)vf);
 		}
 	}
 
-	if (frame_dur > 0 && saved_resolution !=
+	if (!atomic_read(&avs_stopping) && frame_dur > 0 && saved_resolution !=
 		frame_width * frame_height * (96000 / frame_dur))
 		schedule_work(&set_clk_work);
 
-	timer->expires = jiffies + PUT_INTERVAL;
-
-	add_timer(timer);
+	if (!atomic_read(&avs_stopping) && !READ_ONCE(recover_flag))
+		mod_timer(timer, jiffies + PUT_INTERVAL);
 }
 
 #ifdef AVSP_LONG_CABAC
@@ -1464,8 +1419,12 @@ static void long_cabac_do_work(struct work_struct *work)
 		);
 #endif
 	mutex_lock(&vavs_mutex);
+	if (atomic_read(&avs_stopping)) {
+		mutex_unlock(&vavs_mutex);
+		return;
+	}
 	long_cabac_busy = 1;
-	while (READ_VREG(LONG_CABAC_REQ)) {
+	while (!atomic_read(&avs_stopping) && (READ_VREG(LONG_CABAC_REQ) & 1)) {
 		if (process_long_cabac() < 0) {
 			status = -1;
 			break;
@@ -1481,7 +1440,7 @@ static void long_cabac_do_work(struct work_struct *work)
 		kfifo_len(&recycle_q)
 		);
 #endif
-	if (status < 0) {
+	if (status < 0 && !atomic_read(&avs_stopping)) {
 		pr_info("transcoding error, local reset\r\n");
 		vavs_local_reset();
 	}
@@ -1490,62 +1449,78 @@ static void long_cabac_do_work(struct work_struct *work)
 #endif
 
 #ifdef AVSP_LONG_CABAC
-static void init_avsp_long_cabac_buf(void)
+static void uninit_avsp_long_cabac_buf(void)
 {
-#if 0
-	es_write_addr_phy = (unsigned long)codec_mm_alloc_for_dma(
-		"vavs",
-		PAGE_ALIGN(MAX_CODED_FRAME_SIZE)/PAGE_SIZE,
-		0, CODEC_MM_FLAGS_DMA_CPU);
-	es_write_addr_virt = codec_mm_phys_to_virt(es_write_addr_phy);
+	avsp_heap_adr = NULL;
 
-#elif 0
-	es_write_addr_virt =
-		(void *)dma_alloc_coherent(amports_get_dma_device(),
-		 MAX_CODED_FRAME_SIZE, &es_write_addr_phy,
-		GFP_KERNEL);
-#else
-	/*es_write_addr_virt = kmalloc(MAX_CODED_FRAME_SIZE, GFP_KERNEL);
-	 *	es_write_addr_virt = (void *)__get_free_pages(GFP_KERNEL,
-	 *	get_order(MAX_CODED_FRAME_SIZE));
-	 */
-	es_write_addr_virt = &es_write_addr[0];
-	if (es_write_addr_virt == NULL) {
-		pr_err("%s: failed to alloc es_write_addr_virt buffer\n",
-			__func__);
-		return;
+	if (es_write_addr_virt) {
+		codec_mm_free_for_dma("vavs", (unsigned long)es_write_addr_phy);
+		es_write_addr_virt = NULL;
+		es_write_addr_phy = 0;
 	}
 
-	es_write_addr_phy = dma_map_single(amports_get_dma_device(),
-			es_write_addr_virt,
-			MAX_CODED_FRAME_SIZE, DMA_BIDIRECTIONAL);
-	if (dma_mapping_error(amports_get_dma_device(),
-			es_write_addr_phy)) {
-		pr_err("%s: failed to map es_write_addr_virt buffer\n",
-			__func__);
-		/*kfree(es_write_addr_virt);*/
-		es_write_addr_virt = NULL;
-		return;
+#ifdef BITSTREAM_READ_TMP_NO_CACHE
+	if (bitstream_read_tmp) {
+		dma_free_coherent(amports_get_dma_device(),
+			SVA_STREAM_BUF_SIZE, bitstream_read_tmp,
+			bitstream_read_tmp_phy);
+		bitstream_read_tmp = NULL;
+		bitstream_read_tmp_phy = 0;
+	}
+#else
+	if (bitstream_read_tmp) {
+		dma_unmap_single(amports_get_dma_device(),
+			bitstream_read_tmp_phy,
+			SVA_STREAM_BUF_SIZE, DMA_FROM_DEVICE);
+		kfree(bitstream_read_tmp);
+		bitstream_read_tmp = NULL;
+		bitstream_read_tmp_phy = 0;
 	}
 #endif
+}
 
+static int init_avsp_long_cabac_buf(void)
+{
+	unsigned long es_phy;
+
+	uninit_avsp_long_cabac_buf();
+
+	es_phy = codec_mm_alloc_for_dma("vavs",
+		PAGE_ALIGN(MAX_CODED_FRAME_SIZE) / PAGE_SIZE,
+		0, CODEC_MM_FLAGS_DMA_CPU);
+	if (!es_phy) {
+		pr_err("%s: failed to alloc es_write_addr buffer\n",
+			__func__);
+		return -ENOMEM;
+	}
+	es_write_addr_phy = (dma_addr_t)es_phy;
+	es_write_addr_virt = codec_mm_phys_to_virt(es_phy);
+	if (!es_write_addr_virt) {
+		pr_err("%s: failed to map es_write_addr buffer\n",
+			__func__);
+		codec_mm_free_for_dma("vavs", es_phy);
+		es_write_addr_phy = 0;
+		return -ENOMEM;
+	}
 
 #ifdef BITSTREAM_READ_TMP_NO_CACHE
 	bitstream_read_tmp =
 		(void *)dma_alloc_coherent(amports_get_dma_device(),
 			SVA_STREAM_BUF_SIZE, &bitstream_read_tmp_phy,
-			 GFP_KERNEL);
-
-#else
-
-	bitstream_read_tmp = kmalloc(SVA_STREAM_BUF_SIZE, GFP_KERNEL);
-		/*bitstream_read_tmp = (void *)__get_free_pages(GFP_KERNEL,
-		 *get_order(MAX_CODED_FRAME_SIZE));
-		 */
-	if (bitstream_read_tmp == NULL) {
+			GFP_KERNEL);
+	if (!bitstream_read_tmp) {
 		pr_err("%s: failed to alloc bitstream_read_tmp buffer\n",
 			__func__);
-		return;
+		uninit_avsp_long_cabac_buf();
+		return -ENOMEM;
+	}
+#else
+	bitstream_read_tmp = kmalloc(SVA_STREAM_BUF_SIZE, GFP_KERNEL);
+	if (!bitstream_read_tmp) {
+		pr_err("%s: failed to alloc bitstream_read_tmp buffer\n",
+			__func__);
+		uninit_avsp_long_cabac_buf();
+		return -ENOMEM;
 	}
 
 	bitstream_read_tmp_phy = dma_map_single(amports_get_dma_device(),
@@ -1553,12 +1528,16 @@ static void init_avsp_long_cabac_buf(void)
 			SVA_STREAM_BUF_SIZE, DMA_FROM_DEVICE);
 	if (dma_mapping_error(amports_get_dma_device(),
 			bitstream_read_tmp_phy)) {
-		pr_err("%s: failed to map rpm buffer\n", __func__);
+		pr_err("%s: failed to map bitstream_read_tmp buffer\n",
+			__func__);
 		kfree(bitstream_read_tmp);
 		bitstream_read_tmp = NULL;
-		return;
+		bitstream_read_tmp_phy = 0;
+		uninit_avsp_long_cabac_buf();
+		return -ENOMEM;
 	}
 #endif
+	return 0;
 }
 #endif
 
@@ -1578,57 +1557,71 @@ static s32 vavs_init(void)
 
 	amvdec_enable();
 	vavs_local_init(false);
+	if (!mm_blk_handle) {
+		stat = 0;
+		amvdec_disable();
+		vfree(buf);
+		return -ENOMEM;
+	}
 
 	if (get_cpu_major_id() >= AM_MESON_CPU_MAJOR_ID_GXM)
 		size = get_firmware_data(VIDEO_DEC_AVS, buf);
 	else {
-		if (firmware_sel == 1)
+		if (active_firmware_sel == 1)
 			size = get_firmware_data(VIDEO_DEC_AVS_NOCABAC, buf);
 #ifdef AVSP_LONG_CABAC
 		else {
-			init_avsp_long_cabac_buf();
+			ret = init_avsp_long_cabac_buf();
+			if (ret < 0)
+				goto err_cabac;
 			size = get_firmware_data(VIDEO_DEC_AVS, buf);
 		}
 #endif
 	}
 
 	if (size < 0) {
-		amvdec_disable();
-		pr_err("get firmware fail.");
-		vfree(buf);
-		return -1;
+		pr_err("get firmware fail.\n");
+		ret = -ENOENT;
+		goto err_fw;
 	}
 
 	if (get_cpu_major_id() >= AM_MESON_CPU_MAJOR_ID_GXM)
 		ret = amvdec_loadmc_ex(VFORMAT_AVS, NULL, buf);
-	else if (firmware_sel == 1)
+	else if (active_firmware_sel == 1)
 		ret = amvdec_loadmc_ex(VFORMAT_AVS, "avs_no_cabac", buf);
 	else
 		ret = amvdec_loadmc_ex(VFORMAT_AVS, NULL, buf);
 
 	if (ret < 0) {
-		amvdec_disable();
-		vfree(buf);
 		pr_err("AVS: the %s fw loading failed, err: %x\n",
 			vdec_tee_enabled() ? "TEE" : "local", ret);
-		return -EBUSY;
+		ret = -EBUSY;
+		goto err_fw;
 	}
 
 	vfree(buf);
+	buf = NULL;
 
 	stat |= STAT_MC_LOAD;
 
 	/* enable AMRISC side protocol */
 	ret = vavs_prot_init();
 	if (ret < 0)
-		return ret;
+		goto err_fw;
+
+#ifdef AVSP_LONG_CABAC
+	if (active_firmware_sel == 0) {
+		INIT_WORK(&long_cabac_wd_work, long_cabac_do_work);
+		long_cabac_work_init = true;
+	}
+#endif
 
 #ifdef HANDLE_AVS_IRQ
 	if (vdec_request_irq(VDEC_IRQ_1, vavs_isr,
 			"vavs-irq", (void *)vavs_dec_id)) {
-		amvdec_disable();
 		pr_info("vavs irq register error.\n");
-		return -ENOENT;
+		ret = -ENOENT;
+		goto err_fw;
 	}
 #endif
 
@@ -1664,10 +1657,6 @@ static s32 vavs_init(void)
 
 	stat |= STAT_TIMER_ARM;
 
-#ifdef AVSP_LONG_CABAC
-	if (firmware_sel == 0)
-		INIT_WORK(&long_cabac_wd_work, long_cabac_do_work);
-#endif
 	vdec_source_changed(VFORMAT_AVS,
 					1920, 1080, 30);
 	amvdec_start();
@@ -1675,25 +1664,53 @@ static s32 vavs_init(void)
 	stat |= STAT_VDEC_RUN;
 
 	return 0;
+
+err_fw:
+#ifdef AVSP_LONG_CABAC
+	long_cabac_work_init = false;
+	uninit_avsp_long_cabac_buf();
+err_cabac:
+#endif
+	if (mm_blk_handle) {
+		decoder_bmmu_box_free(mm_blk_handle);
+		mm_blk_handle = NULL;
+	}
+	stat = 0;
+	amvdec_disable();
+	vfree(buf);
+	return ret;
 }
 
 static int amvdec_avs_probe(struct platform_device *pdev)
 {
 	struct vdec_s *pdata = *(struct vdec_s **)pdev->dev.platform_data;
 
+	if (get_cpu_major_id() < AM_MESON_CPU_MAJOR_ID_GXL)
+		return -ENODEV;
+
 	if (pdata == NULL) {
 		pr_info("amvdec_avs memory resource undefined.\n");
 		return -EFAULT;
 	}
-	if (get_cpu_major_id() >= AM_MESON_CPU_MAJOR_ID_GXM || disable_longcabac_trans)
-		firmware_sel = 1;
+	atomic_set(&avs_stopping, 0);
+	WRITE_ONCE(recover_flag, 0);
+#ifdef AVSP_LONG_CABAC
+	long_cabac_work_init = false;
+	if (get_cpu_major_id() >= AM_MESON_CPU_MAJOR_ID_GXM ||
+	    disable_longcabac_trans || firmware_sel != 0)
+		active_firmware_sel = 1;
+	else
+		active_firmware_sel = 0;
+#else
+	active_firmware_sel = 1;
+#endif
 
-	if (firmware_sel == 1) {
-		vf_buf_num = 8;
+	if (active_firmware_sel == 1) {
+		vf_buf_num_used = 8;
 		canvas_base = 0;
 		canvas_num = 2;
 	} else {
-
+		vf_buf_num_used = clamp_t(u32, READ_ONCE(vf_buf_num), 4, VF_BUF_NUM_MAX);
 		canvas_base = 128;
 		canvas_num = 2; /*NV21*/
 	}
@@ -1712,8 +1729,11 @@ static int amvdec_avs_probe(struct platform_device *pdev)
 	pdata->user_data_read = NULL;
 	pdata->reset_userdata_fifo = NULL;
 
-	vavs_vdec_info_init();
-
+	if (vavs_vdec_info_init() < 0) {
+		pdata->dec_status = NULL;
+		pdata->set_isreset = NULL;
+		return -ENOMEM;
+	}
 
 	if (NULL == user_data_buffer) {
 		user_data_buffer =
@@ -1723,6 +1743,10 @@ static int amvdec_avs_probe(struct platform_device *pdev)
 		if (!user_data_buffer) {
 			pr_info("%s: Can not allocate user_data_buffer\n",
 				   __func__);
+			kfree(gvs);
+			gvs = NULL;
+			pdata->dec_status = NULL;
+			pdata->set_isreset = NULL;
 			return -ENOMEM;
 		}
 		pr_debug("user_data_buffer = 0x%p, user_data_buffer_phys = 0x%x\n",
@@ -1740,9 +1764,24 @@ static int amvdec_avs_probe(struct platform_device *pdev)
 
 	if (vavs_init() < 0) {
 		pr_info("amvdec_avs init failed.\n");
+		cancel_work_sync(&fatal_error_wd_work);
+		cancel_work_sync(&userdata_push_work);
+		cancel_work_sync(&notify_work);
+		cancel_work_sync(&set_clk_work);
+		if (user_data_buffer != NULL) {
+			dma_free_coherent(
+				amports_get_dma_device(),
+				USER_DATA_SIZE,
+				user_data_buffer,
+				user_data_buffer_phys);
+			user_data_buffer = NULL;
+			user_data_buffer_phys = 0;
+		}
 		kfree(gvs);
 		gvs = NULL;
 		pdata->dec_status = NULL;
+		pdata->set_isreset = NULL;
+		vdec = NULL;
 		return -ENODEV;
 	}
 	return 0;
@@ -1750,20 +1789,20 @@ static int amvdec_avs_probe(struct platform_device *pdev)
 
 static int amvdec_avs_remove(struct platform_device *pdev)
 {
+	atomic_set(&avs_stopping, 1);
+	mutex_lock(&vavs_mutex);
+
 	if (stat & STAT_TIMER_ARM) {
 		del_timer_sync(&recycle_timer);
 		stat &= ~STAT_TIMER_ARM;
 	}
-	cancel_work_sync(&fatal_error_wd_work);
-	atomic_set(&error_handler_run, 0);
 
-	cancel_work_sync(&userdata_push_work);
-
-	cancel_work_sync(&notify_work);
+	WRITE_VREG(ASSIST_MBOX1_MASK, 0);
 	if (stat & STAT_VDEC_RUN) {
 		amvdec_stop();
 		stat &= ~STAT_VDEC_RUN;
 	}
+	mutex_unlock(&vavs_mutex);
 
 	if (stat & STAT_ISR_REG) {
 		vdec_free_irq(VDEC_IRQ_1, (void *)vavs_dec_id);
@@ -1771,40 +1810,21 @@ static int amvdec_avs_remove(struct platform_device *pdev)
 	}
 
 #ifdef AVSP_LONG_CABAC
-	if (firmware_sel == 0) {
-		mutex_lock(&vavs_mutex);
+	if (long_cabac_work_init) {
 		cancel_work_sync(&long_cabac_wd_work);
-		mutex_unlock(&vavs_mutex);
-
-		if (es_write_addr_virt) {
-#if 0
-			codec_mm_free_for_dma("vavs", es_write_addr_phy);
-#else
-			dma_unmap_single(amports_get_dma_device(),
-				es_write_addr_phy,
-				MAX_CODED_FRAME_SIZE, DMA_FROM_DEVICE);
-			/*kfree(es_write_addr_virt);*/
-			es_write_addr_virt = NULL;
-#endif
-		}
-
-#ifdef BITSTREAM_READ_TMP_NO_CACHE
-		if (bitstream_read_tmp) {
-			dma_free_coherent(amports_get_dma_device(),
-				SVA_STREAM_BUF_SIZE, bitstream_read_tmp,
-				bitstream_read_tmp_phy);
-			bitstream_read_tmp = NULL;
-		}
-#else
-		if (bitstream_read_tmp) {
-			dma_unmap_single(amports_get_dma_device(),
-				bitstream_read_tmp_phy,
-				SVA_STREAM_BUF_SIZE, DMA_FROM_DEVICE);
-			kfree(bitstream_read_tmp);
-			bitstream_read_tmp = NULL;
-		}
-#endif
+		long_cabac_work_init = false;
 	}
+#endif
+	cancel_work_sync(&fatal_error_wd_work);
+	atomic_set(&error_handler_run, 0);
+
+	cancel_work_sync(&userdata_push_work);
+
+	cancel_work_sync(&notify_work);
+	cancel_work_sync(&set_clk_work);
+
+#ifdef AVSP_LONG_CABAC
+	uninit_avsp_long_cabac_buf();
 #endif
 	if (stat & STAT_VF_HOOK) {
 		if (fr_hint_status == VDEC_HINTED)
@@ -1841,11 +1861,12 @@ static int amvdec_avs_remove(struct platform_device *pdev)
 	pr_debug("total frame %d, avi_flag %d, rate %d\n", total_frame, avi_flag,
 		   vavs_amstream_dec_info.rate);
 #endif
+	vdec->dec_status = NULL;
+	vdec->set_isreset = NULL;
 	kfree(gvs);
 	gvs = NULL;
 	vdec = NULL;
-
-	cancel_work_sync(&set_clk_work);
+	stat = 0;
 	return 0;
 }
 
@@ -1885,15 +1906,11 @@ static struct codec_profile_t amvdec_avs_profile = {
 };
 
 static struct mconfig avs_configs[] = {
-	MC_PU32("stat", &stat),
 	MC_PU32("debug_flag", &debug_flag),
 	MC_PU32("error_recovery_mode", &error_recovery_mode),
 	MC_PU32("pic_type", &pic_type),
 	MC_PU32("radr", &radr),
 	MC_PU32("vf_buf_num", &vf_buf_num),
-	MC_PU32("vf_buf_num_used", &vf_buf_num_used),
-	MC_PU32("canvas_base", &canvas_base),
-	MC_PU32("firmware_sel", &firmware_sel),
 };
 static struct mconfig_node avs_node;
 
@@ -1902,13 +1919,28 @@ static int __init amvdec_avs_driver_init_module(void)
 {
 	pr_debug("amvdec_avs module init\n");
 
+	if (get_cpu_major_id() < AM_MESON_CPU_MAJOR_ID_GXL) {
+		pr_debug("amvdec_avs: unsupported CPU\n");
+		return 0;
+	}
+
 	if (platform_driver_register(&amvdec_avs_driver)) {
 		pr_info("failed to register amvdec_avs driver\n");
 		return -ENODEV;
 	}
 
-	if (get_cpu_major_id() >= AM_MESON_CPU_MAJOR_ID_GXBB)
+#ifdef AVSP_LONG_CABAC
+	if (get_cpu_major_id() >= AM_MESON_CPU_MAJOR_ID_GXM ||
+	    (!disable_longcabac_trans && firmware_sel == 0))
 		amvdec_avs_profile.profile = "avs+";
+	else
+		amvdec_avs_profile.profile = "";
+#else
+	if (get_cpu_major_id() >= AM_MESON_CPU_MAJOR_ID_GXM)
+		amvdec_avs_profile.profile = "avs+";
+	else
+		amvdec_avs_profile.profile = "";
+#endif
 
 	vcodec_profile_register(&amvdec_avs_profile);
 	INIT_REG_NODE_CONFIGS("media.decoder", &avs_node,
@@ -1920,12 +1952,15 @@ static void __exit amvdec_avs_driver_remove_module(void)
 {
 	pr_debug("amvdec_avs module remove.\n");
 
+	if (get_cpu_major_id() < AM_MESON_CPU_MAJOR_ID_GXL)
+		return;
+
 	platform_driver_unregister(&amvdec_avs_driver);
 }
 
 /****************************************/
 
-module_param(stat, uint, 0664);
+module_param(stat, uint, 0444);
 MODULE_PARM_DESC(stat, "\n amvdec_avs stat\n");
 
 /******************************************
@@ -1965,17 +2000,17 @@ MODULE_PARM_DESC(rval, "\nrval\n");
 module_param(vf_buf_num, uint, 0664);
 MODULE_PARM_DESC(vf_buf_num, "\nvf_buf_num\n");
 
-module_param(vf_buf_num_used, uint, 0664);
+module_param(vf_buf_num_used, uint, 0444);
 MODULE_PARM_DESC(vf_buf_num_used, "\nvf_buf_num_used\n");
 
-module_param(canvas_base, uint, 0664);
+module_param(canvas_base, uint, 0444);
 MODULE_PARM_DESC(canvas_base, "\ncanvas_base\n");
 
 
-module_param(firmware_sel, uint, 0664);
+module_param(firmware_sel, uint, 0444);
 MODULE_PARM_DESC(firmware_sel, "\n firmware_sel\n");
 
-module_param(disable_longcabac_trans, uint, 0664);
+module_param(disable_longcabac_trans, uint, 0444);
 MODULE_PARM_DESC(disable_longcabac_trans, "\n disable_longcabac_trans\n");
 
 module_param(dec_control, uint, 0664);

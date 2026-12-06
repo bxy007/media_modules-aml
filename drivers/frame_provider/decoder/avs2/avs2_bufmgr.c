@@ -17,38 +17,13 @@
 *
 * Description:
 */
-#include <linux/kernel.h>
-#include <linux/module.h>
-#include <linux/types.h>
+#ifdef __KERNEL__
 #include <linux/errno.h>
-#include <linux/interrupt.h>
-#include <linux/semaphore.h>
-#include <linux/delay.h>
-#include <linux/timer.h>
-#include <linux/kfifo.h>
-#include <linux/kthread.h>
-#include <linux/spinlock.h>
-#include <linux/platform_device.h>
+#include <linux/kernel.h>
+#include <linux/string.h>
 #include <linux/amlogic/media/vfm/vframe.h>
-#include <linux/amlogic/media/utils/amstream.h>
-#include <linux/amlogic/media/utils/vformat.h>
-#include <linux/amlogic/media/frame_sync/ptsserv.h>
-#include <linux/amlogic/media/canvas/canvas.h>
-#include <linux/amlogic/media/vfm/vframe_provider.h>
-#include <linux/amlogic/media/vfm/vframe_receiver.h>
-#include <linux/dma-mapping.h>
-#include <linux/dma-contiguous.h>
-#include <linux/slab.h>
-#include <linux/amlogic/tee.h>
-#include "../../../stream_input/amports/amports_priv.h"
-#include <linux/amlogic/media/codec_mm/codec_mm.h>
-#include "../utils/decoder_mmu_box.h"
-#include "../utils/decoder_bmmu_box.h"
+#endif
 #include "avs2_global.h"
-
-#include <linux/amlogic/media/utils/vdec_reg.h>
-#include "../utils/vdec.h"
-#include "../utils/amvdec.h"
 
 #undef pr_info
 #define pr_info printk
@@ -60,7 +35,7 @@
 		;\
 }
 
-int16_t get_param(uint16_t value, int8_t *print_info)
+static int16_t get_param(uint16_t value, const char *print_info)
 {
 	if (is_avs2_print_param())
 		pr_info("%s = %x\n", print_info, value);
@@ -410,6 +385,7 @@ void Get_I_Picture_Header(struct avs2_decoder *avs2_dec)
 #if RD1501_FIX_BG /*//Longfei.Wang@mediatek.com*/
 	hd->background_picture_flag = 0;
 	hd->background_picture_output_flag = 0;
+	hd->background_reference_enable = 0;
 	img->typeb = 0;
 #endif
 
@@ -473,26 +449,18 @@ void Get_I_Picture_Header(struct avs2_decoder *avs2_dec)
 
 		}
 		{
-			int32_t RPS_idx;/* = (img->coding_order-1) % gop_size;*/
-			int32_t predict;
 			int32_t j;
-			predict =
-				get_param(rpm_param->p.predict,
-				"use RCS in SPS");
-			/*if (predict) {*/
-			RPS_idx =
-				get_param(rpm_param->p.RPS_idx,
-				"predict for RCS");
-			/*    hd->curr_RPS = hd->decod_RPS[RPS_idx];*/
-			/*} else {*/
-			/*gop size16*/
+
+			get_param(rpm_param->p.predict, "use RCS in SPS");
+			get_param(rpm_param->p.RPS_idx, "predict for RCS");
 			hd->curr_RPS.referd_by_others =
 				get_param(rpm_param->p.referd_by_others_cur,
 				"refered by others");
 			hd->curr_RPS.num_of_ref =
 				get_param(rpm_param->p.num_of_ref_cur,
 				"num of reference picture");
-			for (j = 0; j < hd->curr_RPS.num_of_ref; j++) {
+			for (j = 0; j < hd->curr_RPS.num_of_ref &&
+			     j < MAXREF; j++) {
 				hd->curr_RPS.ref_pic[j] =
 					get_param(rpm_param->p.ref_pic_cur[j],
 					"delta COI of ref pic");
@@ -516,7 +484,6 @@ void Get_I_Picture_Header(struct avs2_decoder *avs2_dec)
 			}
 			/*u_v(1, "marker bit");*/
 
-			/*}*/
 		}
 		/*xyji 12.23*/
 		if (hd->low_delay) {
@@ -667,7 +634,8 @@ void Get_PB_Picture_Header(struct avs2_decoder *avs2_dec)
 			RPS_idx =
 				get_param(rpm_param->p.RPS_idx,
 				"predict for RPS");
-			hd->curr_RPS = hd->decod_RPS[RPS_idx];
+			if (RPS_idx >= 0 && RPS_idx < MAXGOP)
+				hd->curr_RPS = hd->decod_RPS[RPS_idx];
 		} /*else*/
 		{
 			/*gop size16*/
@@ -680,7 +648,8 @@ void Get_PB_Picture_Header(struct avs2_decoder *avs2_dec)
 				get_param(
 				rpm_param->p.num_of_ref_cur,
 				"num of reference picture");
-			for (j = 0; j < hd->curr_RPS.num_of_ref; j++) {
+			for (j = 0; j < hd->curr_RPS.num_of_ref &&
+			     j < MAXREF; j++) {
 				hd->curr_RPS.ref_pic[j] =
 					get_param(
 					rpm_param->p.ref_pic_cur[j],
@@ -759,1106 +728,484 @@ void Get_PB_Picture_Header(struct avs2_decoder *avs2_dec)
 
 
 
-void calc_picture_distance(struct avs2_decoder *avs2_dec)
+static void retire_ref(struct avs2_frame_s *pic)
 {
-	struct ImageParameters_s    *img = &avs2_dec->img;
+	pic->refered_by_others = 0;
+	pic->temporal_id = -1;
+	if (pic->is_output == -1)
+		pic->imgtr_fwRefDistance = AVS2_INVALID_POI;
+	/* Publish ordinary reference retirement to the slot availability check. */
+	smp_store_release(&pic->imgcoi_ref, AVS2_INVALID_COI);
+}
+
+static void calc_picture_distance(struct avs2_decoder *avs2_dec)
+{
+	struct ImageParameters_s *img = &avs2_dec->img;
 	struct Video_Com_data_s *hc = &avs2_dec->hc;
 	struct Video_Dec_data_s *hd = &avs2_dec->hd;
-	/*
-	union param_u *rpm_param = &avs2_dec->param;
+	int32_t doi;
+	int i, j;
 
-	for POC mode 0:
-	uint32_t        MaxPicDistanceLsb = (1 << 8);
-	 */
-	if (img->coding_order  <  img->PrevPicDistanceLsb)
+	if (img->seq_header_indicate != 1 || img->coding_order >= AVS2_DOI_CYCLE)
+		return;
 
-	{
-		int32_t i, j;
-
+	doi = img->coding_order;
+	if (avs2_dec->fref[0] && img->coding_order < img->PrevPicDistanceLsb) {
 		hc->total_frames++;
 		for (i = 0; i < avs2_dec->ref_maxbuffer; i++) {
-			if (
-				avs2_dec->fref[i]->imgtr_fwRefDistance
-				>= 0) {
-				avs2_dec->fref[i]->
-				imgtr_fwRefDistance -= 256;
-				avs2_dec->fref[i]->
-				imgcoi_ref -= 256;
-			}
-#if RD170_FIX_BG
-	for (j = 0; j < MAXREF; j++) {
-#else
-		for (j = 0; j < 4; j++) {
-#endif
-			avs2_dec->fref[i]->ref_poc[j] -= 256;
+			struct avs2_frame_s *pic = avs2_dec->fref[i];
+			int32_t rebased_coi;
+
+			if (pic->imgcoi_ref < -AVS2_DOI_CYCLE)
+				continue;
+
+			rebased_coi = pic->imgcoi_ref - AVS2_DOI_CYCLE;
+			pic->imgtr_fwRefDistance -= AVS2_DOI_CYCLE;
+			for (j = 0; j < MAXREF; j++)
+				pic->ref_poc[j] -= AVS2_DOI_CYCLE;
+
+			/* GY/T 299.1-2016, sections 9.2.2 and 7.2.2.3. */
+			if (doi - rebased_coi > AVS2_MAX_RPS_OFFSET)
+				retire_ref(pic);
+			else
+				WRITE_ONCE(pic->imgcoi_ref, rebased_coi);
 		}
-	}
-	for (i = 0; i < avs2_dec->outprint.buffer_num; i++) {
-		avs2_dec->outprint.stdoutdata[i].framenum -= 256;
-		avs2_dec->outprint.stdoutdata[i].tr -= 256;
+		for (i = 0; i < avs2_dec->outprint.buffer_num; i++) {
+			struct STDOUT_DATA_s *out = &avs2_dec->outprint.stdoutdata[i];
+
+			out->framenum -= AVS2_DOI_CYCLE;
+			out->tr -= AVS2_DOI_CYCLE;
+		}
+
+		hd->last_output -= AVS2_DOI_CYCLE;
+		hd->curr_IDRtr -= AVS2_DOI_CYCLE;
+		hd->curr_IDRcoi -= AVS2_DOI_CYCLE;
+		hd->next_IDRtr -= AVS2_DOI_CYCLE;
+		hd->next_IDRcoi -= AVS2_DOI_CYCLE;
 	}
 
-	hd->last_output -= 256;
-	hd->curr_IDRtr -= 256;
-	hd->curr_IDRcoi -= 256;
-	hd->next_IDRtr -= 256;
-	hd->next_IDRcoi -= 256;
-	}
-	if (hd->low_delay == 0) {
-		img->tr = img->coding_order +
-		hd->displaydelay - hd->picture_reorder_delay;
-	} else {
-		img->tr =
-		img->coding_order;
-	}
+	img->PrevPicDistanceLsb = img->coding_order % AVS2_DOI_CYCLE;
+	img->tr = doi;
+	if (!hd->low_delay)
+		img->tr += hd->displaydelay - hd->picture_reorder_delay;
 
-#if REMOVE_UNUSED
 	img->pic_distance = img->tr;
-#else
-	img->pic_distance = img->tr % 256;
-#endif
 	hc->picture_distance = img->pic_distance;
-
 }
 
 int32_t avs2_init_global_buffers(struct avs2_decoder *avs2_dec)
 {
-	struct inp_par    *input = &avs2_dec->input;
-	struct ImageParameters_s    *img = &avs2_dec->img;
+	struct ImageParameters_s *img = &avs2_dec->img;
 	struct Video_Com_data_s *hc = &avs2_dec->hc;
+	int i;
 
-	int32_t refnum;
+	if (avs2_dec->ref_maxbuffer < 0 || avs2_dec->ref_maxbuffer > REF_MAXBUFFER)
+		return -EINVAL;
 
-	int32_t memory_size = 0;
-	/*
-int32_t img_height = (hd->vertical_size + img->auto_crop_bottom);
-	 */
-	img->buf_cycle = input->buf_cycle + 1;
-
-	img->buf_cycle *= 2;
-
+	img->buf_cycle = (avs2_dec->input.buf_cycle + 1) * 2;
 	hc->background_ref = hc->backgroundReferenceFrame;
 
-	for (refnum = 0; refnum < REF_MAXBUFFER; refnum++) {
-		avs2_dec->fref[refnum] = &avs2_dec->frm_pool[refnum];
+	for (i = 0; i < AVS2_MAX_BUFFER_NUM; i++) {
+		struct avs2_frame_s *pic = &avs2_dec->frm_pool[i];
 
-		/*//avs2_dec->fref[i] memory allocation*/
-		if (is_avs2_print_bufmgr_detail())
-			pr_info("[t] avs2_dec->fref[%d]@0x%p\n",
-			refnum, avs2_dec->fref[refnum]);
-		avs2_dec->fref[refnum]->imgcoi_ref = -257;
-		avs2_dec->fref[refnum]->is_output = -1;
-		avs2_dec->fref[refnum]->refered_by_others = -1;
-		avs2_dec->fref[refnum]->
-			imgtr_fwRefDistance = -256;
-		init_frame_t(avs2_dec->fref[refnum]);
-#ifdef AML
-		avs2_dec->fref[refnum]->index = refnum;
-#endif
+		memset(pic, 0, sizeof(*pic));
+		pic->index = i;
+		pic->is_output = -1;
+		retire_ref(pic);
 	}
-#ifdef AML
+
+	/* Reserve the last configured hardware index for the GB picture. */
+	avs2_dec->m_bg = &avs2_dec->frm_pool[avs2_dec->ref_maxbuffer];
+	for (i = 0; i < REF_MAXBUFFER; i++)
+		avs2_dec->fref[i] = &avs2_dec->frm_pool[i + (i >= avs2_dec->ref_maxbuffer)];
 	avs2_dec->f_bg = NULL;
 
-	avs2_dec->m_bg = &avs2_dec->frm_pool[REF_MAXBUFFER];
-		/*///avs2_dec->fref[i] memory allocation*/
-	if (is_avs2_print_bufmgr_detail())
-		pr_info("[t] avs2_dec->m_bg@0x%p\n",
-		avs2_dec->m_bg);
-	avs2_dec->m_bg->imgcoi_ref = -257;
-	avs2_dec->m_bg->is_output = -1;
-	avs2_dec->m_bg->refered_by_others = -1;
-	avs2_dec->m_bg->imgtr_fwRefDistance = -256;
-	init_frame_t(avs2_dec->m_bg);
-	avs2_dec->m_bg->index = refnum;
-#endif
-
 #if BCBR
-	/*init BCBR related*/
 	img->iNumCUsInFrame =
 		((img->width + MAX_CU_SIZE - 1) / MAX_CU_SIZE)
-		* ((img->height + MAX_CU_SIZE - 1)
-		/ MAX_CU_SIZE);
-	/*img->BLCUidx =  (int32_t*) calloc(
-	  img->iNumCUsInFrame, sizeof(int32_t));*/
-	/*memset( img->BLCUidx, 0, img->iNumCUsInFrame);*/
-#endif
-	return memory_size;
-}
-
-#ifdef AML
-static void free_unused_buffers(struct avs2_decoder *avs2_dec)
-{
-	struct inp_par    *input = &avs2_dec->input;
-	struct ImageParameters_s    *img = &avs2_dec->img;
-	struct Video_Com_data_s *hc = &avs2_dec->hc;
-
-	int32_t refnum;
-
-	img->buf_cycle = input->buf_cycle + 1;
-
-	img->buf_cycle *= 2;
-
-	hc->background_ref = hc->backgroundReferenceFrame;
-
-	for (refnum = 0; refnum < REF_MAXBUFFER; refnum++) {
-#ifndef NO_DISPLAY
-		if (avs2_dec->fref[refnum]->vf_ref > 0 ||
-			avs2_dec->fref[refnum]->to_prepare_disp)
-			continue;
-#endif
-		if (is_avs2_print_bufmgr_detail())
-			pr_info("%s[t] avs2_dec->fref[%d]@0x%p\n",
-			__func__, refnum, avs2_dec->fref[refnum]);
-		avs2_dec->fref[refnum]->imgcoi_ref = -257;
-		avs2_dec->fref[refnum]->is_output = -1;
-		avs2_dec->fref[refnum]->refered_by_others = -1;
-		avs2_dec->fref[refnum]->
-			imgtr_fwRefDistance = -256;
-		memset(avs2_dec->fref[refnum]->ref_poc, 0,
-			sizeof(avs2_dec->fref[refnum]->ref_poc));
-	}
-	avs2_dec->f_bg = NULL;
-
-	if (is_avs2_print_bufmgr_detail())
-		pr_info("%s[t] avs2_dec->m_bg@0x%p\n",
-		__func__, avs2_dec->m_bg);
-	avs2_dec->m_bg->imgcoi_ref = -257;
-	avs2_dec->m_bg->is_output = -1;
-	avs2_dec->m_bg->refered_by_others = -1;
-	avs2_dec->m_bg->imgtr_fwRefDistance = -256;
-	memset(avs2_dec->m_bg->ref_poc, 0,
-		sizeof(avs2_dec->m_bg->ref_poc));
-
-#if BCBR
-	/*init BCBR related*/
-	img->iNumCUsInFrame =
-		((img->width + MAX_CU_SIZE - 1) / MAX_CU_SIZE)
-		* ((img->height + MAX_CU_SIZE - 1)
-		/ MAX_CU_SIZE);
-	/*img->BLCUidx =  (int32_t*) calloc(
-	  img->iNumCUsInFrame, sizeof(int32_t));*/
-	/*memset( img->BLCUidx, 0, img->iNumCUsInFrame);*/
-#endif
-}
-#endif
-
-void init_frame_t(struct avs2_frame_s *currfref)
-{
-	memset(currfref, 0, sizeof(struct avs2_frame_s));
-	currfref->imgcoi_ref          = -257;
-	currfref->is_output           = -1;
-	currfref->refered_by_others   = -1;
-	currfref->imgtr_fwRefDistance = -256;
-	memset(currfref->ref_poc, 0, sizeof(currfref->ref_poc));
-}
-
-void get_reference_list_info(struct avs2_decoder *avs2_dec, int8_t *str)
-{
-	struct ImageParameters_s    *img = &avs2_dec->img;
-	struct Video_Com_data_s *hc = &avs2_dec->hc;
-
-	int8_t str_tmp[16];
-	int32_t i;
-	/* int32_t poc = hc->f_rec->imgtr_fwRefDistance;
-	  fred.chiu@mediatek.com*/
-
-	if (img->num_of_references > 0) {
-		strcpy(str, "[");
-		for (i = 0; i < img->num_of_references; i++) {
-#if RD1510_FIX_BG
-			if (img->type == B_IMG) {
-				sprintf(str_tmp, "%4d    ",
-					hc->f_rec->
-					ref_poc[
-					img->num_of_references - 1 - i]);
-			} else {
-				sprintf(str_tmp, "%4d    ",
-					hc->f_rec->ref_poc[i]);
-			}
-#else
-			sprintf(str_tmp, "%4d     ",
-				avs2_dec->fref[i]->imgtr_fwRefDistance);
-#endif
-
-			str_tmp[5] = '\0';
-			strcat(str, str_tmp);
-		}
-		strcat(str, "]");
-	} else {
-		str[0] = '\0';
-	}
-}
-
-void prepare_RefInfo(struct avs2_decoder *avs2_dec)
-{
-	struct ImageParameters_s    *img = &avs2_dec->img;
-	struct Video_Com_data_s *hc = &avs2_dec->hc;
-	struct Video_Dec_data_s *hd = &avs2_dec->hd;
-
-	int32_t i, j;
-	int32_t ii;
-	struct avs2_frame_s *tmp_fref;
-
-	/*update IDR frame*/
-	if (img->tr > hd->next_IDRtr && hd->curr_IDRtr != hd->next_IDRtr) {
-		hd->curr_IDRtr  = hd->next_IDRtr;
-		hd->curr_IDRcoi = hd->next_IDRcoi;
-	}
-	/* re-order the ref buffer according to RPS*/
-	img->num_of_references = hd->curr_RPS.num_of_ref;
-
-#if 1
-	/*rain*/
-	if (is_avs2_print_bufmgr_detail()) {
-		pr_info("%s: coding_order is %d, curr_IDRcoi is %d\n",
-		__func__, img->coding_order, hd->curr_IDRcoi);
-		for (ii = 0; ii < MAXREF; ii++) {
-			pr_info("ref_pic(%d)=%d\n",
-			ii, hd->curr_RPS.ref_pic[ii]);
-	}
-	for (ii = 0; ii < avs2_dec->ref_maxbuffer; ii++) {
-		pr_info(
-			"fref[%d]: index %d imgcoi_ref %d imgtr_fwRefDistance %d\n",
-			ii, avs2_dec->fref[ii]->index,
-			avs2_dec->fref[ii]->imgcoi_ref,
-			avs2_dec->fref[ii]->imgtr_fwRefDistance);
-	}
-	}
-#endif
-
-	for (i = 0; i < hd->curr_RPS.num_of_ref; i++) {
-		/*int32_t accumulate = 0;*/
-		/* copy tmp_fref from avs2_dec->fref[i] */
-		tmp_fref = avs2_dec->fref[i];
-
-#if REMOVE_UNUSED
-		for (j = i; j < avs2_dec->ref_maxbuffer; j++) {
-			/*/////////////to be modified  IDR*/
-			if (avs2_dec->fref[j]->imgcoi_ref ==
-				img->coding_order -
-				hd->curr_RPS.ref_pic[i]) {
-				break;
-			}
-		}
-#else
-
-		for (j = i; j < avs2_dec->ref_maxbuffer; j++) {
-			/*/////////////to be modified  IDR*/
-			int32_t k , tmp_tr;
-			for (k = 0; k < avs2_dec->ref_maxbuffer; k++) {
-				if (((int32_t)img->coding_order -
-					(int32_t)hd->curr_RPS.ref_pic[i]) ==
-					avs2_dec->fref[k]->imgcoi_ref &&
-					avs2_dec->fref[k]->imgcoi_ref >= -256) {
-					break;
-				}
-			}
-			if (k == avs2_dec->ref_maxbuffer) {
-				tmp_tr =
-				-1-1;
-			} else {
-				tmp_tr =
-					avs2_dec->fref[k]->imgtr_fwRefDistance;
-			}
-			if (tmp_tr < hd->curr_IDRtr) {
-				hd->curr_RPS.ref_pic[i] =
-					img->coding_order - hd->curr_IDRcoi;
-
-				for (k = 0; k < i; k++) {
-					if (hd->curr_RPS.ref_pic[k] ==
-						hd->curr_RPS.ref_pic[i]) {
-						accumulate++;
-						break;
-					}
-				}
-			}
-			if (avs2_dec->fref[j]->imgcoi_ref ==
-				img->coding_order - hd->curr_RPS.ref_pic[i]) {
-				break;
-			}
-		}
-		if (j == avs2_dec->ref_maxbuffer || accumulate)
-			img->num_of_references--;
-#endif
-		if (j != avs2_dec->ref_maxbuffer) {
-			/* copy avs2_dec->fref[i] from avs2_dec->fref[j] */
-			avs2_dec->fref[i] = avs2_dec->fref[j];
-			/* copy avs2_dec->fref[j] from ferf[tmp] */
-			avs2_dec->fref[j] = tmp_fref;
-			if (is_avs2_print_bufmgr_detail()) {
-				pr_info("%s, switch %d %d: ", __func__, i, j);
-				for (ii = 0; ii < hd->curr_RPS.num_of_ref
-				|| ii <= j; ii++)
-					pr_info("%d ",
-					avs2_dec->fref[ii]->index);
-				pr_info("\n");
-			}
-		}
-	}
-	if (img->type == B_IMG &&
-		(avs2_dec->fref[0]->imgtr_fwRefDistance <= img->tr
-		|| avs2_dec->fref[1]->imgtr_fwRefDistance >= img->tr)) {
-
-		pr_info("wrong reference configuration for B frame\n");
-		pr_info(
-			"fref0 imgtr_fwRefDistance %d, fref1 imgtr_fwRefDistance %d, img->tr %d\n",
-				avs2_dec->fref[0]->imgtr_fwRefDistance,
-				avs2_dec->fref[1]->imgtr_fwRefDistance,
-				img->tr);
-		hc->f_rec->error_mark = 1;
-		avs2_dec->bufmgr_error_flag = 1;
-		return; /* exit(-1);*/
-		/*******************************************/
-	}
-
-#if !FIX_PROFILE_LEVEL_DPB_RPS_1
-	/* delete the frame that will never be used*/
-	for (i = 0; i < hd->curr_RPS.num_to_remove; i++) {
-		for (j = 0; j < avs2_dec->ref_maxbuffer; j++) {
-			if (avs2_dec->fref[j]->imgcoi_ref >= -256
-				&& avs2_dec->fref[j]->imgcoi_ref
-				== img->coding_order -
-				hd->curr_RPS.remove_pic[i]) {
-				break;
-			}
-		}
-		if (j < avs2_dec->ref_maxbuffer &&
-			j >= img->num_of_references) {
-			avs2_dec->fref[j]->imgcoi_ref = -257;
-#if M3480_TEMPORAL_SCALABLE
-			avs2_dec->fref[j]->temporal_id = -1;
-#endif
-			if (avs2_dec->fref[j]->is_output == -1) {
-				avs2_dec->fref[j]->
-				imgtr_fwRefDistance = -256;
-			}
-		}
-	}
-#endif
-
-	/* add inter-view reference picture*/
-
-	/*   add current frame to ref buffer*/
-	for (i = 0; i < avs2_dec->ref_maxbuffer; i++) {
-		if ((avs2_dec->fref[i]->imgcoi_ref < -256
-			|| abs(avs2_dec->fref[i]->
-				imgtr_fwRefDistance - img->tr) >= 128)
-				&& avs2_dec->fref[i]->is_output == -1
-				&& avs2_dec->fref[i]->bg_flag == 0
-#ifndef NO_DISPLAY
-				&& avs2_dec->fref[i]->vf_ref == 0
-				&& avs2_dec->fref[i]->to_prepare_disp == 0
-#endif
-				) {
-			break;
-		}
-	}
-	if (i == avs2_dec->ref_maxbuffer) {
-		pr_info(
-			"%s, warning, no enough buf\n",
-			__func__);
-		i--;
-	}
-
-	hc->f_rec        = avs2_dec->fref[i];
-	hc->currentFrame = hc->f_rec->ref;
-	hc->f_rec->imgtr_fwRefDistance = img->tr;
-	hc->f_rec->imgcoi_ref = img->coding_order;
-#if M3480_TEMPORAL_SCALABLE
-	hc->f_rec->temporal_id = hd->cur_layer;
-#endif
-	hc->f_rec->is_output = 1;
-#ifdef AML
-	hc->f_rec->error_mark = 0;
-	hc->f_rec->decoded_lcu = 0;
-	hc->f_rec->slice_type = img->type;
-#endif
-	hc->f_rec->refered_by_others = hd->curr_RPS.referd_by_others;
-	if (is_avs2_print_bufmgr_detail())
-		pr_info(
-			"%s, set f_rec (cur_pic) <= fref[%d] img->tr %d coding_order %d img_type %d\n",
-			__func__, i, img->tr, img->coding_order,
-			img->type);
-
-	if (img->type != B_IMG) {
-		for (j = 0;
-			j < img->num_of_references; j++) {
-			hc->f_rec->ref_poc[j] =
-			avs2_dec->fref[j]->imgtr_fwRefDistance;
-		}
-	} else {
-		hc->f_rec->ref_poc[0] =
-			avs2_dec->fref[1]->imgtr_fwRefDistance;
-		hc->f_rec->ref_poc[1] =
-			avs2_dec->fref[0]->imgtr_fwRefDistance;
-	}
-
-#if M3480_TEMPORAL_SCALABLE
-
-	for (j = img->num_of_references;
-		j < 4; j++) {
-		/**/
-		hc->f_rec->ref_poc[j] = 0;
-	}
-
-	if (img->type == INTRA_IMG) {
-		int32_t l;
-		for (l = 0; l < 4; l++) {
-			hc->f_rec->ref_poc[l]
-			= img->tr;
-		}
-	}
-
-#endif
-
-/*////////////////////////////////////////////////////////////////////////*/
-	/* updata ref pointer*/
-
-	if (img->type != I_IMG) {
-
-		img->imgtr_next_P = img->type == B_IMG ?
-			avs2_dec->fref[0]->imgtr_fwRefDistance : img->tr;
-		if (img->type == B_IMG) {
-			hd->trtmp = avs2_dec->fref[0]->imgtr_fwRefDistance;
-			avs2_dec->fref[0]->imgtr_fwRefDistance =
-			avs2_dec->fref[1]->imgtr_fwRefDistance;
-		}
-	}
-#if 1
-	/*rain*/
-	if (is_avs2_print_bufmgr_detail()) {
-		for (ii = 0; ii < avs2_dec->ref_maxbuffer; ii++) {
-			pr_info(
-			"fref[%d]: index %d imgcoi_ref %d imgtr_fwRefDistance %d refered %d, is_out %d, bg %d, vf_ref %d ref_pos(%d,%d,%d,%d,%d,%d,%d)\n",
-			ii, avs2_dec->fref[ii]->index,
-			avs2_dec->fref[ii]->imgcoi_ref,
-			avs2_dec->fref[ii]->imgtr_fwRefDistance,
-			avs2_dec->fref[ii]->refered_by_others,
-			avs2_dec->fref[ii]->is_output,
-			avs2_dec->fref[ii]->bg_flag,
-			avs2_dec->fref[ii]->vf_ref,
-			avs2_dec->fref[ii]->ref_poc[0],
-			avs2_dec->fref[ii]->ref_poc[1],
-			avs2_dec->fref[ii]->ref_poc[2],
-			avs2_dec->fref[ii]->ref_poc[3],
-			avs2_dec->fref[ii]->ref_poc[4],
-			avs2_dec->fref[ii]->ref_poc[5],
-			avs2_dec->fref[ii]->ref_poc[6]
-		);
-	}
-	}
-#endif
-}
-
-int32_t init_frame(struct avs2_decoder *avs2_dec)
-{
-	struct ImageParameters_s    *img = &avs2_dec->img;
-	struct Video_Com_data_s *hc = &avs2_dec->hc;
-	struct Video_Dec_data_s *hd = &avs2_dec->hd;
-
-
-#if RD1510_FIX_BG
-	if (img->type == I_IMG &&
-		img->typeb == BACKGROUND_IMG) { /*G/GB frame*/
-		img->num_of_references = 0;
-	} else if (img->type == P_IMG && img->typeb == BP_IMG) {
-		/* only one reference frame(G\GB) for S frame*/
-		img->num_of_references = 1;
-	}
-#endif
-
-	if (img->typeb == BACKGROUND_IMG &&
-		hd->background_picture_output_flag == 0) {
-		hc->currentFrame = hc->background_ref;
-#ifdef AML
-		hc->cur_pic = avs2_dec->m_bg;
-#endif
-	} else {
-		prepare_RefInfo(avs2_dec);
-#ifdef AML
-		hc->cur_pic = hc->f_rec;
-#endif
-	}
-
-
-#ifdef FIX_CHROMA_FIELD_MV_BK_DIST
-	if (img->typeb == BACKGROUND_IMG
-		&& img->is_field_sequence) {
-		avs2_dec->bk_img_is_top_field
-			= img->is_top_field;
-	}
+		* ((img->height + MAX_CU_SIZE - 1) / MAX_CU_SIZE);
 #endif
 	return 0;
 }
 
-void delete_trbuffer(struct outdata_s *data, int32_t pos)
+static void get_reference_list_info(struct avs2_decoder *avs2_dec, char *str)
 {
-	int32_t i;
-	for (i = pos;
-		i < data->buffer_num - 1; i++) {
-		data->stdoutdata[i] =
-		data->stdoutdata[i + 1];
+	struct ImageParameters_s *img = &avs2_dec->img;
+	struct avs2_frame_s *pic = avs2_dec->hc.cur_pic;
+	int i;
+
+	if (!img->num_of_references) {
+		str[0] = '\0';
+		return;
 	}
-	data->buffer_num--;
+
+	*str++ = '[';
+	for (i = 0; i < img->num_of_references; i++) {
+		int ref = img->type == B_IMG ? img->num_of_references - 1 - i : i;
+
+		str += sprintf(str, "%4d ", pic->ref_poc[ref]);
+	}
+	strcpy(str, "]");
 }
 
-#if RD170_FIX_BG
-void flushDPB(struct avs2_decoder *avs2_dec)
+static int find_rps_ref(struct avs2_decoder *avs2_dec, int offset, int first)
+{
+	int32_t coi;
+	int i;
+
+	if (offset <= 0 || offset > AVS2_MAX_RPS_OFFSET)
+		return -1;
+
+	coi = (int32_t)avs2_dec->img.coding_order - offset;
+	for (i = first; i < avs2_dec->ref_maxbuffer; i++) {
+		struct avs2_frame_s *pic = avs2_dec->fref[i];
+
+		if (pic->imgcoi_ref >= -AVS2_DOI_CYCLE &&
+		    pic->refered_by_others > 0 && pic->imgcoi_ref == coi)
+			return i;
+	}
+	return -1;
+}
+
+static void restore_b_reference(struct avs2_decoder *avs2_dec)
 {
 	struct Video_Dec_data_s *hd = &avs2_dec->hd;
-	int j, tmp_min, i, pos = -1;
-	int search_times = avs2_dec->outprint.buffer_num;
 
-	tmp_min = 1 << 20;
-	i = 0, j = 0;
-	pos = -1;
-
-	for (j = 0; j < search_times; j++) {
-		pos = -1;
-		tmp_min = (1 << 20);
-		/*search for min poi picture to display*/
-		for (i = 0; i < avs2_dec->outprint.buffer_num; i++) {
-			if (avs2_dec->outprint.stdoutdata[i].tr < tmp_min) {
-				pos = i;
-				tmp_min = avs2_dec->outprint.stdoutdata[i].tr;
-			}
-		}
-
-		if (pos != -1) {
-			hd->last_output = avs2_dec->outprint.stdoutdata[pos].tr;
-			report_frame(avs2_dec, &avs2_dec->outprint, pos);
-			if (avs2_dec->outprint.stdoutdata[pos].typeb
-				== BACKGROUND_IMG &&
-			avs2_dec->outprint.stdoutdata[pos].
-			background_picture_output_flag
-			== 0) {
-				/*write_GB_frame(hd->p_out_background);*/
-			} else {
-				write_frame(avs2_dec,
-					avs2_dec->outprint.stdoutdata[pos].tr);
-			}
-
-			delete_trbuffer(&avs2_dec->outprint, pos);
-		}
-	}
-
-	/*clear dpb info*/
-	for (j = 0; j < REF_MAXBUFFER; j++) {
-		avs2_dec->fref[j]->imgtr_fwRefDistance = -256;
-		avs2_dec->fref[j]->imgcoi_ref = -257;
-		avs2_dec->fref[j]->temporal_id = -1;
-		avs2_dec->fref[j]->refered_by_others = 0;
+	if (hd->trtmp_ref) {
+		hd->trtmp_ref->imgtr_fwRefDistance = hd->trtmp;
+		hd->trtmp_ref = NULL;
 	}
 }
-#endif
 
-
-
-#if M3480_TEMPORAL_SCALABLE
-void cleanRefMVBufRef(int pos)
+void avs2_discard_picture(struct avs2_decoder *avs2_dec)
 {
-#if 0
-	int k, x, y;
-	/*re-init mvbuf*/
-	for (k = 0; k < 2; k++) {
-		for (y = 0; y < img->height / MIN_BLOCK_SIZE; y++) {
-			for (x = 0; x < img->width / MIN_BLOCK_SIZE; x++)
-				fref[pos]->mvbuf[y][x][k] = 0;
+	struct Video_Com_data_s *hc = &avs2_dec->hc;
+	struct avs2_frame_s *pic = hc->cur_pic;
 
-		}
-	}
-	/*re-init refbuf*/
-	for (y = 0; y < img->height / MIN_BLOCK_SIZE; y++) {
-		for (x = 0; x < img->width / MIN_BLOCK_SIZE ; x++)
-			fref[pos]->refbuf[y][x] = -1;
+	restore_b_reference(avs2_dec);
 
+	if (pic && pic != avs2_dec->m_bg) {
+		/* No decoded picture was queued for output from this slot. */
+		smp_store_release(&pic->is_output, -1);
+		retire_ref(pic);
 	}
-#endif
+
+	hc->cur_pic = NULL;
+	hc->f_rec = NULL;
+	hc->currentFrame = NULL;
 }
-#endif
 
-static int frame_postprocessing(struct avs2_decoder *avs2_dec)
+static int prepare_RefInfo(struct avs2_decoder *avs2_dec)
 {
-	struct ImageParameters_s    *img = &avs2_dec->img;
+	struct ImageParameters_s *img = &avs2_dec->img;
 	struct Video_Com_data_s *hc = &avs2_dec->hc;
 	struct Video_Dec_data_s *hd = &avs2_dec->hd;
+	struct avs2_frame_s **fref = avs2_dec->fref;
+	struct avs2_frame_s *pic = NULL;
+	int num_refs = hd->curr_RPS.num_of_ref;
+	bool is_s_picture = img->type == P_IMG && img->typeb == BP_IMG;
+	int i;
 
-	int32_t pointer_tmp = avs2_dec->outprint.buffer_num;
-	int32_t i;
-	struct STDOUT_DATA_s *p_outdata;
-#if RD160_FIX_BG
-	int32_t j, tmp_min, output_cur_dec_pic, pos = -1;
-	int32_t search_times = avs2_dec->outprint.buffer_num;
-#endif
-	/*pic dist by Grandview Semi. @ [06-07-20 15:25]*/
-	img->PrevPicDistanceLsb = (img->coding_order % 256);
+	if (img->type == I_IMG || is_s_picture)
+		num_refs = 0;
+	else if (num_refs < 1 || num_refs > MAXREF ||
+		 (img->type == B_IMG && num_refs != 2))
+		return -EINVAL;
 
-	pointer_tmp = avs2_dec->outprint.buffer_num;
-	p_outdata   = &avs2_dec->outprint.stdoutdata[pointer_tmp];
+	if ((is_s_picture || hd->background_reference_enable) &&
+	    (!avs2_dec->f_bg || !avs2_dec->f_bg->bg_flag))
+		return -ENOENT;
 
-	p_outdata->type = img->type;
-	p_outdata->typeb = img->typeb;
-	p_outdata->framenum = img->tr;
-	p_outdata->tr = img->tr;
-#if 0 /*def ORI*/
-	p_outdata->qp = img->qp;
-#else
-	p_outdata->qp = 0;
-#endif
-	/*p_outdata->snr_y = snr->snr_y;*/
-	/*p_outdata->snr_u = snr->snr_u;*/
-	/*p_outdata->snr_v = snr->snr_v;*/
-	p_outdata->tmp_time = hd->tmp_time;
-	p_outdata->picture_structure = img->picture_structure;
-	/*p_outdata->curr_frame_bits =
-	  StatBitsPtr->curr_frame_bits;*/
-	/*p_outdata->emulate_bits = StatBitsPtr->emulate_bits;*/
-#if RD1501_FIX_BG
-	p_outdata->background_picture_output_flag
-		= hd->background_picture_output_flag;
-		/*Longfei.Wang@mediatek.com*/
-#endif
+	/* The background picture has dedicated hardware canvas slots. */
+	for (i = 0; i < num_refs; i++) {
+		int j = find_rps_ref(avs2_dec, hd->curr_RPS.ref_pic[i], i);
 
-#if RD160_FIX_BG
-	p_outdata->picture_reorder_delay = hd->picture_reorder_delay;
-#endif
-	avs2_dec->outprint.buffer_num++;
+		if (j < 0) {
+			if (is_avs2_print_bufmgr_detail())
+				pr_info("AVS2 missing reference for DOI %u, offset %d\n",
+					img->coding_order, hd->curr_RPS.ref_pic[i]);
+			return -ENOENT;
+		}
+		swap(fref[i], fref[j]);
+	}
 
-#if RD170_FIX_BG
-	search_times = avs2_dec->outprint.buffer_num;
-#endif
-	/* record the reference list*/
-	strcpy(p_outdata->str_reference_list, hc->str_list_reference);
+	if (img->type == B_IMG &&
+	    (fref[0]->imgtr_fwRefDistance <= img->tr ||
+	     fref[1]->imgtr_fwRefDistance >= img->tr)) {
+		pr_info("AVS2 invalid B references: POIs %d, %d for picture %d\n",
+			fref[0]->imgtr_fwRefDistance, fref[1]->imgtr_fwRefDistance,
+			img->tr);
+		return -EINVAL;
+	}
 
-#if !REF_OUTPUT
-	#error "!!!REF_OUTPUT should be 1"
-	for (i = 0; i < avs2_dec->outprint.buffer_num; i++) {
-		min_tr(avs2_dec->outprint, &pos);
-		if (avs2_dec->outprint.stdoutdata[pos].tr < img->tr
-			|| avs2_dec->outprint.stdoutdata[pos].tr
-			== (hd->last_output + 1)) {
-			hd->last_output = avs2_dec->outprint.stdoutdata[pos].tr;
-			report_frame(avs2_dec, &avs2_dec->outprint, pos);
-#if 0 /*def ORI*/
-			write_frame(hd->p_out,
-			avs2_dec->outprint.stdoutdata[pos].tr);
-#endif
-			delete_trbuffer(&avs2_dec->outprint, pos);
-			i--;
+	for (i = 0; i < avs2_dec->ref_maxbuffer; i++) {
+		if (avs2_slot_free(fref[i])) {
+			pic = fref[i];
+			break;
+		}
+	}
+	if (!pic) {
+		if (is_avs2_print_bufmgr_detail())
+			pr_info("AVS2 DPB full at DOI %u\n", img->coding_order);
+		return -ENOSPC;
+	}
+
+	WRITE_ONCE(pic->is_output, 1);
+	WRITE_ONCE(pic->imgcoi_ref, (int32_t)img->coding_order);
+	pic->imgtr_fwRefDistance = img->tr;
+	pic->temporal_id = hd->cur_layer;
+	pic->refered_by_others = hd->curr_RPS.referd_by_others;
+	pic->error_mark = 0;
+	pic->decoded_lcu = 0;
+	pic->slice_type = img->type;
+	memset(pic->ref_poc, 0, sizeof(pic->ref_poc));
+
+	img->num_of_references = num_refs;
+	if (img->type == B_IMG) {
+		pic->ref_poc[0] = fref[1]->imgtr_fwRefDistance;
+		pic->ref_poc[1] = fref[0]->imgtr_fwRefDistance;
+		img->imgtr_next_P = pic->ref_poc[1];
+		hd->trtmp = img->imgtr_next_P;
+		hd->trtmp_ref = fref[0];
+		fref[0]->imgtr_fwRefDistance = pic->ref_poc[0];
+	} else {
+		for (i = 0; i < num_refs; i++)
+			pic->ref_poc[i] = fref[i]->imgtr_fwRefDistance;
+
+		if (img->type == I_IMG) {
+			for (i = 0; i < 4; i++)
+				pic->ref_poc[i] = img->tr;
 		} else {
-			break;
+			img->imgtr_next_P = img->tr;
 		}
 	}
-#else
-#if RD160_FIX_BG /*Longfei.Wang@mediatek.com*/
-	tmp_min = 1 << 20;
-	i = 0, j = 0;
-	output_cur_dec_pic = 0;
-	pos = -1;
-	for (j = 0; j < search_times; j++) {
-		pos = -1;
-		tmp_min = (1 << 20);
-		/*search for min poi picture to display*/
-		for (i = 0; i < avs2_dec->outprint.buffer_num; i++) {
-			if ((avs2_dec->outprint.stdoutdata[i].tr < tmp_min) &&
-				((avs2_dec->outprint.stdoutdata[i].tr
-				+ avs2_dec->outprint.stdoutdata[i].
-					picture_reorder_delay)
-				<= (int32_t)img->coding_order)) {
-				pos = i;
-				tmp_min = avs2_dec->outprint.stdoutdata[i].tr;
-			}
-		}
 
-		if ((0 == hd->displaydelay) && (0 == output_cur_dec_pic)) {
-			if (img->tr <= tmp_min)	{/*fred.chiu@mediatek.com*/
-				/*output current decode picture
-				  right now*/
-				pos = avs2_dec->outprint.buffer_num - 1;
-				output_cur_dec_pic = 1;
-			}
-		}
-		if (pos != -1) {
-			hd->last_output = avs2_dec->outprint.stdoutdata[pos].tr;
-			report_frame(avs2_dec, &avs2_dec->outprint, pos);
-#if 1 /*def ORI*/
-			if (avs2_dec->outprint.stdoutdata[pos].typeb
-				== BACKGROUND_IMG &&
-				avs2_dec->outprint.stdoutdata[pos].
-				background_picture_output_flag == 0) {
-				/**/
-				/**/
-			} else {
-				write_frame(avs2_dec,
-				avs2_dec->outprint.stdoutdata[pos].tr);
-			}
-#endif
-			delete_trbuffer(&avs2_dec->outprint, pos);
-		}
-
-	}
-
-#else
-	#error "!!!RD160_FIX_BG should be defined"
-	if (img->coding_order +
-		(uint32_t)hc->total_frames * 256 >=
-		(uint32_t)hd->picture_reorder_delay) {
-		int32_t tmp_min, pos = -1;
-		tmp_min = 1 << 20;
-
-		for (i = 0; i <
-			avs2_dec->outprint.buffer_num; i++) {
-			if (avs2_dec->outprint.stdoutdata[i].tr
-				< tmp_min &&
-				avs2_dec->outprint.stdoutdata[i].tr
-				>= hd->last_output) {
-				/*GB has the same "tr" with "last_output"*/
-				pos = i;
-				tmp_min =
-				avs2_dec->outprint.stdoutdata[i].tr;
-			}
-		}
-
-		if (pos != -1) {
-			hd->last_output = avs2_dec->outprint.stdoutdata[pos].tr;
-			report_frame(avs2_dec, &avs2_dec->outprint, pos);
-#if RD1501_FIX_BG
-			if (avs2_dec->outprint.stdoutdata[pos].typeb
-				== BACKGROUND_IMG && avs2_dec->
-				outprint.stdoutdata[pos].
-				background_picture_output_flag == 0) {
-#else
-				if (avs2_dec->outprint.stdoutdata[pos].typeb
-					== BACKGROUND_IMG &&
-					hd->background_picture_output_flag
-					== 0) {
-#endif
-					write_GB_frame(
-						hd->p_out_background);
-				} else {
-					write_frame(avs2_dec,
-					avs2_dec->outprint.stdoutdata[pos].tr);
-				}
-				delete_trbuffer(&avs2_dec->outprint, pos);
-
-			}
-
-		}
-#endif
-#endif
-	return pos;
-
-	}
-
-void write_frame(struct avs2_decoder *avs2_dec, int32_t pos)
-{
-	int32_t j;
-
-	if (is_avs2_print_bufmgr_detail())
-		pr_info("%s(pos = %d)\n", __func__, pos);
-
-	for (j = 0; j < avs2_dec->ref_maxbuffer; j++) {
-		if (avs2_dec->fref[j]->imgtr_fwRefDistance == pos) {
-			avs2_dec->fref[j]->imgtr_fwRefDistance_bak = pos;
-			avs2_dec->fref[j]->is_output = -1;
-			avs2_dec->fref[j]->to_prepare_disp =
-				avs2_dec->to_prepare_disp_count++;
-			if (avs2_dec->fref[j]->refered_by_others == 0
-				|| avs2_dec->fref[j]->imgcoi_ref
-				== -257) {
-				avs2_dec->fref[j]->imgtr_fwRefDistance
-					= -256;
-				avs2_dec->fref[j]->imgcoi_ref = -257;
-#if M3480_TEMPORAL_SCALABLE
-				avs2_dec->fref[j]->temporal_id = -1;
-#endif
-				if (is_avs2_print_bufmgr_detail())
-					pr_info("%s, fref index %d\n",
-						 __func__, j);
-			}
-			break;
-		}
-	}
+	hc->f_rec = pic;
+	hc->currentFrame = pic->ref;
+	hc->cur_pic = pic;
+	return 0;
 }
 
-/*rain???, outdata *data*/
-void report_frame(struct avs2_decoder *avs2_dec,
-	struct outdata_s *data, int32_t pos)
+static bool is_gb_picture(const struct avs2_decoder *avs2_dec)
 {
-	struct ImageParameters_s    *img = &avs2_dec->img;
+	return avs2_dec->img.typeb == BACKGROUND_IMG &&
+		!avs2_dec->hd.background_picture_output_flag;
+}
+
+static int init_frame(struct avs2_decoder *avs2_dec)
+{
+	struct ImageParameters_s *img = &avs2_dec->img;
 	struct Video_Com_data_s *hc = &avs2_dec->hc;
-	struct Video_Dec_data_s *hd = &avs2_dec->hd;
+	struct avs2_frame_s *pic = avs2_dec->m_bg;
 
-	int8_t *Frmfld;
-	int8_t Frm[] = "FRM";
-	int8_t Fld[] = "FLD";
-	struct STDOUT_DATA_s *p_stdoutdata
-	= &data->stdoutdata[pos];
-	const int8_t *typ;
+	img->num_of_references = 0;
+	if (!is_gb_picture(avs2_dec))
+		return prepare_RefInfo(avs2_dec);
 
-#if 0
-	if (input->MD5Enable & 0x02) {
-		sprintf(MD5str, "%08X%08X%08X%08X\0",
-				p_stdoutdata->DecMD5Value[0],
-				p_stdoutdata->DecMD5Value[1],
-				p_stdoutdata->DecMD5Value[2],
-				p_stdoutdata->DecMD5Value[3]);
-	} else {
-		memset(MD5val, 0, 16);
-		memset(MD5str, 0, 33);
-	}
-#endif
+	if (!pic || pic->index < 0 || READ_ONCE(pic->vf_ref) ||
+	    READ_ONCE(pic->to_prepare_disp))
+		return -ENOSPC;
 
-	if (p_stdoutdata->
-		picture_structure) {
-		Frmfld = Frm;
-	} else {
-		Frmfld = Fld;
-	}
-#if INTERLACE_CODING
-	if (img->is_field_sequence) { /*rcs??*/
-		Frmfld = Fld;
-	}
-#endif
-	if ((p_stdoutdata->tr + hc->total_frames * 256)
-	    == hd->end_SeqTr) {   /* I picture*/
-		/*if ( img->new_sequence_flag == 1 )*/
-		{
-			img->sequence_end_flag = 0;
-			/*fprintf(stdout, "Sequence
-			  End\n\n");*/
-		}
-	}
-	if ((p_stdoutdata->tr + hc->total_frames * 256)
-		== hd->next_IDRtr) {
-#if !RD170_FIX_BG
-		if (hd->vec_flag) /**/
-#endif
-		{
-			hd->vec_flag = 0;
-			/*fprintf(stdout, "Video Edit
-			  Code\n");*/
-		}
-	}
+	memset(pic->ref_poc, 0, sizeof(pic->ref_poc));
+	pic->slice_type = I_IMG;
+	pic->error_mark = 0;
+	pic->decoded_lcu = 0;
+	hc->currentFrame = hc->background_ref;
+	hc->cur_pic = pic;
+	return 0;
+}
 
-	if (p_stdoutdata->typeb == BACKGROUND_IMG) {
-		typ = (hd->background_picture_output_flag != 0) ? "G" : "GB";
-	} else {
-#if REMOVE_UNUSED
-		typ = (p_stdoutdata->type == INTRA_IMG)
-			? "I" : (p_stdoutdata->type == INTER_IMG) ?
-			((p_stdoutdata->typeb == BP_IMG) ? "S" : "P")
-			: (p_stdoutdata->type == F_IMG ? "F" : "B");
-#else
-		typ = (p_stdoutdata->type == INTRA_IMG) ? "I" :
-			(p_stdoutdata->type == INTER_IMG) ?
-			((p_stdoutdata->type == BP_IMG) ? "S" : "P")
-			: (p_stdoutdata->type == F_IMG ? "F" : "B");
-#endif
-	}
+static void write_frame(struct avs2_decoder *avs2_dec,
+	struct avs2_frame_s *pic, int32_t tr)
+{
+	pic->imgtr_fwRefDistance_bak = tr;
+	WRITE_ONCE(pic->to_prepare_disp, avs2_dec->to_prepare_disp_count++);
+	if (!avs2_dec->to_prepare_disp_count)
+		avs2_dec->to_prepare_disp_count = 1;
 
-#if 0
-	/*rain???*/
-	pr_info("%3d(%s)  %3d %5d %7.4f %7.4f %7.4f %5d\t\t%s %8d %6d\t%s",
-			p_stdoutdata->framenum + hc->total_frames * 256,
-			typ, p_stdoutdata->tr + hc->total_frames * 256,
-			p_stdoutdata->qp, p_stdoutdata->snr_y,
-			p_stdoutdata->snr_u, p_stdoutdata->snr_v,
-			p_stdoutdata->tmp_time, Frmfld,
-			p_stdoutdata->curr_frame_bits,
-			p_stdoutdata->emulate_bits,
-			"");
-#endif
+	/* Protect the slot until display has taken its own reference. */
+	smp_store_release(&pic->is_output, -1);
+	if (pic->imgcoi_ref < -AVS2_DOI_CYCLE || pic->refered_by_others <= 0)
+		retire_ref(pic);
+}
+
+static void report_frame(struct avs2_decoder *avs2_dec,
+	const struct STDOUT_DATA_s *out)
+{
 	if (is_avs2_print_bufmgr_detail())
-		pr_info(" %s\n", p_stdoutdata->str_reference_list);
+		pr_info(" %s\n", out->str_reference_list);
 
-	/*fflush(stdout);*/
-	hd->FrameNum++;
+	avs2_dec->hd.FrameNum++;
+}
+
+static void output_frame(struct avs2_decoder *avs2_dec, int pos)
+{
+	struct outdata_s *data = &avs2_dec->outprint;
+	struct STDOUT_DATA_s *out = &data->stdoutdata[pos];
+
+	avs2_dec->hd.last_output = out->tr;
+	report_frame(avs2_dec, out);
+	write_frame(avs2_dec, out->frame, out->tr);
+	data->buffer_num--;
+	memmove(out, out + 1, (data->buffer_num - pos) * sizeof(*out));
+}
+
+static int next_output(const struct avs2_decoder *avs2_dec, bool flush)
+{
+	const struct outdata_s *data = &avs2_dec->outprint;
+	int32_t doi = avs2_dec->img.coding_order;
+	int pos = -1;
+	int i;
+
+	for (i = 0; i < data->buffer_num; i++) {
+		const struct STDOUT_DATA_s *out = &data->stdoutdata[i];
+
+		if (!flush && out->tr + out->picture_reorder_delay > doi)
+			continue;
+
+		if (pos < 0 || out->tr < data->stdoutdata[pos].tr)
+			pos = i;
+	}
+	return pos;
+}
+
+static void flushDPB(struct avs2_decoder *avs2_dec)
+{
+	int i, pos;
+
+	while ((pos = next_output(avs2_dec, true)) >= 0)
+		output_frame(avs2_dec, pos);
+
+	if (!avs2_dec->fref[0])
+		return;
+
+	for (i = 0; i < avs2_dec->ref_maxbuffer; i++) {
+		struct avs2_frame_s *pic = avs2_dec->fref[i];
+
+		retire_ref(pic);
+		WRITE_ONCE(pic->bg_flag, 0);
+	}
+	WRITE_ONCE(avs2_dec->m_bg->bg_flag, 0);
+	avs2_dec->f_bg = NULL;
+	avs2_dec->bk_img_is_top_field = 0;
+}
+
+static void frame_postprocessing(struct avs2_decoder *avs2_dec)
+{
+	struct ImageParameters_s *img = &avs2_dec->img;
+	struct Video_Dec_data_s *hd = &avs2_dec->hd;
+	struct outdata_s *data = &avs2_dec->outprint;
+	struct STDOUT_DATA_s *out;
+	int pos;
+
+	if (data->buffer_num >= REF_MAXBUFFER) {
+		pr_info("AVS2 output queue full at DOI %u\n", img->coding_order);
+		avs2_discard_picture(avs2_dec);
+		return;
+	}
+
+	/* Each pending entry owns one ordinary slot until write_frame(). */
+	out = &data->stdoutdata[data->buffer_num++];
+	out->frame = avs2_dec->hc.cur_pic;
+	out->type = img->type;
+	out->typeb = img->typeb;
+	out->framenum = img->tr;
+	out->tr = img->tr;
+	out->qp = 0;
+	out->tmp_time = hd->tmp_time;
+	out->picture_structure = img->picture_structure;
+	out->background_picture_output_flag = hd->background_picture_output_flag;
+	out->picture_reorder_delay = hd->low_delay ? 0 : hd->picture_reorder_delay;
+	strcpy(out->str_reference_list, avs2_dec->hc.str_list_reference);
+
+	while ((pos = next_output(avs2_dec, false)) >= 0)
+		output_frame(avs2_dec, pos);
+}
+
+struct avs2_frame_s *avs2_next_display_pic(struct avs2_decoder *avs2_dec)
+{
+	struct avs2_frame_s *oldest = NULL;
+	u32 oldest_order = 0;
+	int i;
+
+	for (i = 0; i < avs2_dec->ref_maxbuffer; i++) {
+		struct avs2_frame_s *pic = &avs2_dec->frm_pool[i];
+		u32 order;
+
+		/* Read write_frame()'s display hold after output is published. */
+		if (smp_load_acquire(&pic->is_output) != -1)
+			continue;
+
+		order = READ_ONCE(pic->to_prepare_disp);
+		/* At most ref_maxbuffer consecutive entries can be pending. */
+		if (order && (!oldest || (s32)(order - oldest_order) < 0)) {
+			oldest = pic;
+			oldest_order = order;
+		}
+	}
+
+	return oldest;
 }
 
 void avs2_prepare_header(struct avs2_decoder *avs2_dec, int32_t start_code)
 {
-	struct ImageParameters_s    *img = &avs2_dec->img;
+	struct ImageParameters_s *img = &avs2_dec->img;
 	struct Video_Dec_data_s *hd = &avs2_dec->hd;
+
+	restore_b_reference(avs2_dec);
 
 	switch (start_code) {
 	case SEQUENCE_HEADER_CODE:
 		img->new_sequence_flag = 1;
 		if (is_avs2_print_bufmgr_detail())
 			pr_info("SEQUENCE\n");
-#ifdef TO_CHECK
-#if SEQ_CHANGE_CHECKER
-		if (seq_checker_buf == NULL) {
-			seq_checker_buf = malloc(length);
-			seq_checker_length = length;
-			memcpy(seq_checker_buf, Buf, length);
-		} else {
-			if ((seq_checker_length != length) ||
-				(memcmp(seq_checker_buf, Buf, length) != 0)) {
-				free(seq_checker_buf);
-				/*fprintf(stdout,
-				  "Non-conformance
-				  stream: sequence
-				  header cannot change
-				  !!\n");*/
-#if RD170_FIX_BG
-				seq_checker_buf = NULL;
-				seq_checker_length = 0;
-				seq_checker_buf = malloc(length);
-				seq_checker_length = length;
-				memcpy(seq_checker_buf, Buf, length);
-#endif
-			}
 
-
-		}
-#endif
-#if RD170_FIX_BG
-		if (input->alf_enable
-			&& alfParAllcoated == 1) {
-			ReleaseAlfGlobalBuffer();
-			alfParAllcoated = 0;
-		}
-#endif
-/*TO_CHECK*/
-#endif
-#if FIX_FLUSH_DPB_BY_LF
-		if (hd->vec_flag) {
-			int32_t k;
-			if (is_avs2_print_bufmgr_detail())
-				pr_info("vec_flag is 1, flushDPB and reinit bugmgr\n");
-
+		if (hd->vec_flag || img->sequence_end_flag) {
 			flushDPB(avs2_dec);
-			for (k = 0; k < avs2_dec->ref_maxbuffer; k++)
-				cleanRefMVBufRef(k);
-
 			hd->vec_flag = 0;
-#ifdef AML
-			free_unused_buffers(avs2_dec);
-#else
-			free_global_buffers(avs2_dec);
-#endif
+			img->sequence_end_flag = 0;
 			img->number = 0;
 			img->PrevPicDistanceLsb = 0;
 			avs2_dec->init_hw_flag = 0;
 		}
-#endif
-
-#if FIX_SEQ_END_FLUSH_DPB_BY_LF
-		if (img->new_sequence_flag
-			&& img->sequence_end_flag) {
-			int32_t k;
-			if (is_avs2_print_bufmgr_detail())
-				pr_info(
-				"new_sequence_flag after sequence_end_flag, flushDPB and reinit bugmgr\n");
-			flushDPB(avs2_dec);
-			for (k = 0; k < avs2_dec->ref_maxbuffer; k++)
-				cleanRefMVBufRef(k);
-
-#ifdef AML
-			free_unused_buffers(avs2_dec);
-#else
-			free_global_buffers(avs2_dec);
-#endif
-			img->number = 0;
-			img->PrevPicDistanceLsb = 0;
-			avs2_dec->init_hw_flag = 0;
-		}
-#endif
 		img->seq_header_indicate = 1;
 		break;
 	case I_PICTURE_START_CODE:
-		if (is_avs2_print_bufmgr_detail())
-			pr_info("PIC-I\n");
-		Get_SequenceHeader(avs2_dec);
-		Get_I_Picture_Header(avs2_dec);
-		calc_picture_distance(avs2_dec);
-		Read_ALF_param(avs2_dec);
-		if (!img->seq_header_indicate) {
-			img->B_discard_flag = 1;
-			/*fprintf(stdout, "    I
-			  %3d\t\tDIDSCARD!!\n",
-			  img->tr);*/
-			break;
-		}
-		break;
 	case PB_PICTURE_START_CODE:
 		if (is_avs2_print_bufmgr_detail())
-			pr_info("PIC-PB\n");
+			pr_info("PIC-%s\n", start_code == I_PICTURE_START_CODE ? "I" : "PB");
+
+		if (img->seq_header_indicate != 1) {
+			img->B_discard_flag = 1;
+			break;
+		}
+
 		Get_SequenceHeader(avs2_dec);
-		Get_PB_Picture_Header(avs2_dec);
+		if (start_code == I_PICTURE_START_CODE)
+			Get_I_Picture_Header(avs2_dec);
+		else
+			Get_PB_Picture_Header(avs2_dec);
 		calc_picture_distance(avs2_dec);
 		Read_ALF_param(avs2_dec);
-		/* xiaozhen zheng, 20071009*/
-		if (!img->seq_header_indicate) {
-			img->B_discard_flag = 1;
-
-			if (img->type == P_IMG) {
-				/*fprintf(stdout, "    P
-				  %3d\t\tDIDSCARD!!\n",
-				  img->tr);*/
-			}
-			if (img->type == F_IMG) {
-				/*fprintf(stdout, "    F
-				  %3d\t\tDIDSCARD!!\n",
-				  img->tr);*/
-			} else {
-				/*fprintf(stdout, "    B
-				  %3d\t\tDIDSCARD!!\n",
-				  img->tr);*/
-			}
-
-			break;
-		}
-
-		if (img->seq_header_indicate == 1
-			&& img->type != B_IMG) {
+		if (start_code == PB_PICTURE_START_CODE && img->type != B_IMG)
 			img->B_discard_flag = 0;
-		}
-		if (img->type == B_IMG && img->B_discard_flag == 1
-			&& !img->random_access_decodable_flag) {
-			/*fprintf(stdout, "    B
-			  %3d\t\tDIDSCARD!!\n",
-			  img->tr);*/
-			break;
-		}
-
 		break;
 	case SEQUENCE_END_CODE:
 		if (is_avs2_print_bufmgr_detail())
 			pr_info("SEQUENCE_END_CODE\n");
-#ifdef TO_CHECK
-#if SEQ_CHANGE_CHECKER
-		if (seq_checker_buf != NULL) {
-			free(seq_checker_buf);
-			seq_checker_buf = NULL;
-			seq_checker_length = 0;
-		}
-#endif
-#endif
-img->new_sequence_flag = 1;
-img->sequence_end_flag = 1;
-break;
+
+		img->new_sequence_flag = 1;
+		img->sequence_end_flag = 1;
+		break;
 	case VIDEO_EDIT_CODE:
 		if (is_avs2_print_bufmgr_detail())
 			pr_info("VIDEO_EDIT_CODE\n");
-		/*video_edit_code_data(Buf, startcodepos, length);*/
-		hd->vec_flag = 1;
-#ifdef TO_CHECK
-#if SEQ_CHANGE_CHECKER
-		if (seq_checker_buf != NULL) {
-			free(seq_checker_buf);
-			seq_checker_buf = NULL;
-			seq_checker_length = 0;
-		}
-#endif
-#endif
 
-break;
+		hd->vec_flag = 1;
+		break;
 	}
 }
 
-#ifdef AML
 static uint32_t log2i(uint32_t val)
 {
 	uint32_t ret = -1;
@@ -1868,17 +1215,25 @@ static uint32_t log2i(uint32_t val)
 	}
 	return ret;
 }
-#endif
 
 int32_t avs2_process_header(struct avs2_decoder *avs2_dec)
 {
 	struct inp_par    *input = &avs2_dec->input;
 	struct ImageParameters_s    *img = &avs2_dec->img;
+	struct Video_Com_data_s *hc = &avs2_dec->hc;
 	struct Video_Dec_data_s *hd = &avs2_dec->hd;
 	int32_t lcu_x_num_div;
 	int32_t lcu_y_num_div;
-
 	int32_t N8_SizeScale;
+	int ret;
+
+	hc->cur_pic = NULL;
+	hc->f_rec = NULL;
+	hc->currentFrame = NULL;
+	if (img->seq_header_indicate != 1 || !avs2_dec->fref[0] ||
+	    img->coding_order >= AVS2_DOI_CYCLE)
+		return -EINVAL;
+
 	/*pr_info("%s\n", __func__);*/
 	{
 		N8_SizeScale = 1;
@@ -1924,45 +1279,23 @@ int32_t avs2_process_header(struct avs2_decoder *avs2_dec)
 			(MIN_CU_SIZE * MIN_CU_SIZE);
 	}
 
-	if (img->new_sequence_flag && img->sequence_end_flag) {
-#if 0/*RD170_FIX_BG //*/
-		int32_t k;
-		flushDPB();
-		for (k = 0; k < avs2_dec->ref_maxbuffer; k++)
-			cleanRefMVBufRef(k);
-
-		free_global_buffers();
-		img->number = 0;
-#endif
-		hd->end_SeqTr = img->tr;
-		img->sequence_end_flag = 0;
+	img->current_mb_nr = 0;
+	ret = init_frame(avs2_dec);
+	if (ret < 0) {
+		if (ret != -ENOSPC)
+			avs2_dec->bufmgr_error_flag = 1;
+		return ret;
 	}
+
 	if (img->new_sequence_flag) {
 		hd->next_IDRtr = img->tr;
 		hd->next_IDRcoi = img->coding_order;
 		img->new_sequence_flag = 0;
+		img->sequence_end_flag = 0;
+	} else if (img->tr > hd->next_IDRtr && hd->curr_IDRtr != hd->next_IDRtr) {
+		hd->curr_IDRtr = hd->next_IDRtr;
+		hd->curr_IDRcoi = hd->next_IDRcoi;
 	}
-#if 0/*RD170_FIX_BG*/
-	if (hd->vec_flag) {
-		int32_t k;
-		flushDPB();
-		for (k = 0; k < avs2_dec->ref_maxbuffer; k++)
-			cleanRefMVBufRef(k);
-
-		hd->vec_flag = 0;
-		free_global_buffers();
-		img->number = 0;
-	}
-#endif
-/* allocate memory for frame buffers*/
-#if 0
-/* called in vavs2.c*/
-	if (img->number == 0)
-		avs2_init_global_buffers(avs2_dec);
-#endif
-	img->current_mb_nr = 0;
-
-	init_frame(avs2_dec);
 
 	img->types = img->type;   /* jlzheng 7.15*/
 
@@ -1986,131 +1319,50 @@ int32_t avs2_process_header(struct avs2_decoder *avs2_dec)
 
 int avs2_post_process(struct avs2_decoder *avs2_dec)
 {
-	struct ImageParameters_s    *img = &avs2_dec->img;
+	struct ImageParameters_s *img = &avs2_dec->img;
 	struct Video_Com_data_s *hc = &avs2_dec->hc;
 	struct Video_Dec_data_s *hd = &avs2_dec->hd;
-	int32_t i;
-	int ret;
+	int i;
+
+	restore_b_reference(avs2_dec);
+	if (!hc->cur_pic)
+		return -EINVAL;
+
 	if (img->typeb == BACKGROUND_IMG && hd->background_picture_enable) {
-#ifdef AML
-		for (i = 0; i < avs2_dec->ref_maxbuffer; i++) {
-			if (avs2_dec->fref[i]->bg_flag != 0) {
-				avs2_dec->fref[i]->bg_flag = 0;
-				if (is_avs2_print_bufmgr_detail())
-					pr_info(
-					"clear old BACKGROUND_IMG for index %d\r\n",
-					avs2_dec->fref[i]->index);
-			}
-		}
-		if (is_avs2_print_bufmgr_detail())
-			pr_info(
-			"post_process: set BACKGROUND_IMG flag for %d\r\n",
-			hc->cur_pic->index);
+		if (avs2_dec->f_bg && avs2_dec->f_bg != hc->cur_pic)
+			WRITE_ONCE(avs2_dec->f_bg->bg_flag, 0);
+
 		avs2_dec->f_bg = hc->cur_pic;
-		hc->cur_pic->bg_flag = 1;
-#endif
+		WRITE_ONCE(hc->cur_pic->bg_flag, 1);
+		if (img->is_field_sequence)
+			avs2_dec->bk_img_is_top_field = img->is_top_field;
 	}
 
 #if BCBR
-	if (hd->background_picture_enable
-		&& hd->bcbr_enable && img->number > 0)
+	if (hd->background_picture_enable && hd->bcbr_enable && img->number > 0)
 		updateBgReference();
 #endif
 
-	if (img->typeb == BACKGROUND_IMG &&
-		hd->background_picture_output_flag == 0)
+	if (is_gb_picture(avs2_dec)) {
 		hd->background_number++;
-
-	if (img->type == B_IMG) {
-		avs2_dec->fref[0]->imgtr_fwRefDistance
-		= hd->trtmp;
+	} else {
+		get_reference_list_info(avs2_dec, hc->str_list_reference);
+		frame_postprocessing(avs2_dec);
 	}
 
-	/* record the reference list information*/
-	get_reference_list_info(avs2_dec, avs2_dec->hc.str_list_reference);
+	for (i = 0; i < hd->curr_RPS.num_to_remove; i++) {
+		int j = find_rps_ref(avs2_dec, hd->curr_RPS.remove_pic[i], 0);
 
-	/*pr_info("%s\n", __func__);*/
-	ret = frame_postprocessing(avs2_dec);
-
-#if FIX_PROFILE_LEVEL_DPB_RPS_1
-	/* delete the frame that will never be used*/
-	{
-		int32_t i, j;
-		if (is_avs2_print_bufmgr_detail()) {
-			pr_info(
-				"%s, coding_order %d to remove %d buf: ",
-				__func__,
-				img->coding_order,
-				hd->curr_RPS.num_to_remove);
-			for (i = 0; i < hd->curr_RPS.num_to_remove; i++)
-				pr_info("%d ", hd->curr_RPS.remove_pic[i]);
-			pr_info("\n");
-		}
-		for (i = 0; i < hd->curr_RPS.num_to_remove; i++) {
-			for (j = 0; j < avs2_dec->ref_maxbuffer; j++) {
-
-				if (avs2_dec->fref[j]->imgcoi_ref >= -256
-					&& avs2_dec->fref[j]->imgcoi_ref ==
-					img->coding_order -
-					hd->curr_RPS.remove_pic[i])
-					break;
-			}
-			if (j < avs2_dec->ref_maxbuffer) { /**/
-#if FIX_RPS_PICTURE_REMOVE
-/* Label new frames as "un-referenced" */
-				avs2_dec->fref[j]->refered_by_others = 0;
-
-				/* remove frames which have been outputted */
-				if (avs2_dec->fref[j]->is_output == -1) {
-					avs2_dec->fref[j]->
-					imgtr_fwRefDistance = -256;
-					avs2_dec->fref[j]->imgcoi_ref = -257;
-					avs2_dec->fref[j]->temporal_id = -1;
-
-				}
-#else
-				avs2_dec->fref[j]->imgcoi_ref = -257;
-#if M3480_TEMPORAL_SCALABLE
-				avs2_dec->fref[j]->temporal_id = -1;
-#endif
-				if (avs2_dec->fref[j]->is_output == -1) {
-					avs2_dec->fref[j]->imgtr_fwRefDistance
-						= -256;
-				}
-#endif
-			}
-		}
+		if (j >= 0)
+			retire_ref(avs2_dec->fref[j]);
 	}
-#endif
 
+	if (img->type == B_IMG)
+		hc->Bframe_ctr++;
+	else
+		img->number++;
 
-	/*! TO 19.11.2001 Known Problem: for init_frame
-	 * we have to know the picture type of the
-	 * actual frame*/
-	/*! in case the first slice of the P-Frame
-	 * following the I-Frame was lost we decode this
-	 * P-Frame but! do not write it because it
-	 * was
-	 * assumed to be an I-Frame in init_frame.So we
-	 * force the decoder to*/
-	/*! guess the right picture type. This is a hack
-	 * a should be removed by the time there is a
-	 * clean*/
-	/*! solution where we do not have to know the
-	 * picture type for the function init_frame.*/
-	/*! End TO 19.11.2001//Lou*/
-
-	{
-		if (img->type == I_IMG ||
-			img->type == P_IMG ||
-			img->type == F_IMG)
-			img->number++;
-		else {
-			hc->Bframe_ctr++;  /* B
-					      pictures*/
-		}
-	}
-	return ret;
+	return 0;
 }
 
 void init_avs2_decoder(struct avs2_decoder *avs2_dec)
@@ -2169,7 +1421,6 @@ void init_avs2_decoder(struct avs2_decoder *avs2_dec)
 	avs2_dec->outprint.buffer_num = 0;
 
 	hd->last_output = -1;
-	hd->end_SeqTr = -1;
 	hd->curr_IDRtr = 0;
 	hd->curr_IDRcoi = 0;
 	hd->next_IDRtr = 0;

@@ -1186,23 +1186,15 @@ static void	put_un_used_mv_bufs(struct AVS2Decoder_s *dec)
 static int get_free_buf_count(struct AVS2Decoder_s *dec)
 {
 	struct avs2_decoder *avs2_dec = &dec->avs2_dec;
-	int i;
 	int count = 0;
+	int i;
+
+	if (!avs2_dec->fref[0])
+		return 0;
+
 	for (i = 0; i < avs2_dec->ref_maxbuffer; i++) {
-		if ((avs2_dec->fref[i]->imgcoi_ref < -256
-#if 0
-			|| abs(avs2_dec->fref[i]->
-				imgtr_fwRefDistance - img->tr) >= 128
-#endif
-				) && avs2_dec->fref[i]->is_output == -1
-				&& avs2_dec->fref[i]->bg_flag == 0
-#ifndef NO_DISPLAY
-				&& avs2_dec->fref[i]->vf_ref == 0
-				&& avs2_dec->fref[i]->to_prepare_disp == 0
-#endif
-				) {
+		if (avs2_slot_free(&avs2_dec->frm_pool[i]))
 			count++;
-		}
 	}
 
 	return count;
@@ -1212,23 +1204,12 @@ static int get_free_buf_count(struct AVS2Decoder_s *dec)
 static int get_vf_ref_only_buf_count(struct AVS2Decoder_s *dec)
 {
 	struct avs2_decoder *avs2_dec = &dec->avs2_dec;
-	int i;
 	int count = 0;
+	int i;
+
 	for (i = 0; i < avs2_dec->ref_maxbuffer; i++) {
-		if ((avs2_dec->fref[i]->imgcoi_ref < -256
-#if 0
-			|| abs(avs2_dec->fref[i]->
-				imgtr_fwRefDistance - img->tr) >= 128
-#endif
-				) && avs2_dec->fref[i]->is_output == -1
-				&& avs2_dec->fref[i]->bg_flag == 0
-#ifndef NO_DISPLAY
-				&& avs2_dec->fref[i]->vf_ref > 0
-				&& avs2_dec->fref[i]->to_prepare_disp == 0
-#endif
-				) {
+		if (avs2_slot_vf_only(&avs2_dec->frm_pool[i]))
 			count++;
-		}
 	}
 
 	return count;
@@ -1236,27 +1217,7 @@ static int get_vf_ref_only_buf_count(struct AVS2Decoder_s *dec)
 
 static int get_used_buf_count(struct AVS2Decoder_s *dec)
 {
-	struct avs2_decoder *avs2_dec = &dec->avs2_dec;
-	int i;
-	int count = 0;
-	for (i = 0; i < avs2_dec->ref_maxbuffer; i++) {
-		if ((avs2_dec->fref[i]->imgcoi_ref >= -256
-#if 0
-			|| abs(avs2_dec->fref[i]->
-				imgtr_fwRefDistance - img->tr) >= 128
-#endif
-				) || avs2_dec->fref[i]->is_output != -1
-				|| avs2_dec->fref[i]->bg_flag != 0
-#ifndef NO_DISPLAY
-				|| avs2_dec->fref[i]->vf_ref != 0
-				|| avs2_dec->fref[i]->to_prepare_disp != 0
-#endif
-				) {
-			count++;
-		}
-	}
-
-	return count;
+	return dec->avs2_dec.ref_maxbuffer - get_free_buf_count(dec);
 }
 #endif
 
@@ -2658,11 +2619,7 @@ static void init_pic_list(struct AVS2Decoder_s *dec,
 	dec->frame_width = avs2_dec->img.width;
 
 	for (i = 0; i < dec->used_buf_num; i++) {
-		if (i == (dec->used_buf_num - 1))
-			pic = avs2_dec->m_bg;
-		else
-			pic = avs2_dec->fref[i];
-		pic->index = i;
+		pic = &avs2_dec->frm_pool[i];
 		pic->BUF_index = -1;
 		pic->mv_buf_index = -1;
 		if (config_pic(dec, pic, lcu_size_log2) < 0) {
@@ -2677,10 +2634,7 @@ static void init_pic_list(struct AVS2Decoder_s *dec,
 		pic->pic_h = avs2_dec->img.height;
 	}
 	for (; i < dec->used_buf_num; i++) {
-		if (i == (dec->used_buf_num - 1))
-			pic = avs2_dec->m_bg;
-		else
-			pic = avs2_dec->fref[i];
+		pic = &avs2_dec->frm_pool[i];
 		pic->index = -1;
 		pic->BUF_index = -1;
 		pic->mv_buf_index = -1;
@@ -2708,10 +2662,7 @@ static void init_pic_list_hw(struct AVS2Decoder_s *dec)
 #endif
 #endif
 	for (i = 0; i < dec->used_buf_num; i++) {
-		if (i == (dec->used_buf_num - 1))
-			pic = avs2_dec->m_bg;
-		else
-			pic = avs2_dec->fref[i];
+		pic = &avs2_dec->frm_pool[i];
 		if (pic->index < 0)
 			break;
 #ifdef AVS2_10B_MMU
@@ -2771,6 +2722,7 @@ static void init_pic_list_hw(struct AVS2Decoder_s *dec)
 		WRITE_VREG(HEVC2_HEVCD_MPP_ANC_CANVAS_DATA_ADDR, 0);
 #endif
 	}
+	avs2_dec->init_hw_flag = 1;
 }
 
 
@@ -2780,7 +2732,7 @@ static void dump_pic_list(struct AVS2Decoder_s *dec)
 	struct avs2_decoder *avs2_dec = &dec->avs2_dec;
 	for (ii = 0; ii < avs2_dec->ref_maxbuffer; ii++) {
 		avs2_print(dec, 0,
-		"fref[%d]: index %d decode_id %d mvbuf %d imgcoi_ref %d imgtr_fwRefDistance %d refered %d, pre %d is_out %d, bg %d, vf_ref %d error %d lcu %d ref_pos(%d,%d,%d,%d,%d,%d,%d)\n",
+	"fref[%d]: index %d decode_id %d mvbuf %d imgcoi_ref %d imgtr_fwRefDistance %d refered %d, pre %u is_out %d, bg %d, vf_ref %d error %d lcu %d ref_pos(%d,%d,%d,%d,%d,%d,%d)\n",
 		ii, avs2_dec->fref[ii]->index,
 		avs2_dec->fref[ii]->decode_idx,
 		avs2_dec->fref[ii]->mv_buf_index,
@@ -2790,7 +2742,7 @@ static void dump_pic_list(struct AVS2Decoder_s *dec)
 		avs2_dec->fref[ii]->to_prepare_disp,
 		avs2_dec->fref[ii]->is_output,
 		avs2_dec->fref[ii]->bg_flag,
-		avs2_dec->fref[ii]->vf_ref,
+		READ_ONCE(avs2_dec->fref[ii]->vf_ref),
 		avs2_dec->fref[ii]->error_mark,
 		avs2_dec->fref[ii]->decoded_lcu,
 		avs2_dec->fref[ii]->ref_poc[0],
@@ -4531,17 +4483,10 @@ static struct vframe_s *vavs2_vf_peek(void *op_arg)
 static struct avs2_frame_s *get_pic_by_index(
 	struct AVS2Decoder_s *dec, int index)
 {
-	int i;
-	struct avs2_frame_s *pic = NULL;
-	if (index == (dec->used_buf_num - 1))
-		pic = dec->avs2_dec.m_bg;
-	else if (index >= 0	&& index < dec->used_buf_num) {
-		for (i = 0; i < dec->used_buf_num; i++) {
-			if (dec->avs2_dec.fref[i]->index == index)
-				pic = dec->avs2_dec.fref[i];
-		}
-	}
-	return pic;
+	if (!dec->pic_list_init_flag)
+		return NULL;
+
+	return avs2_frame_by_index(&dec->avs2_dec, index);
 }
 
 static struct vframe_s *vavs2_vf_get(void *op_arg)
@@ -4634,16 +4579,18 @@ static void vavs2_vf_put(struct vframe_s *vf, void *op_arg)
 	if (index < dec->used_buf_num) {
 		unsigned long flags;
 		struct avs2_frame_s *pic;
+		int refs;
 
 		lock_buffer(dec, flags);
 		pic = get_pic_by_index(dec, index);
-		if (pic && pic->vf_ref > 0)
-			pic->vf_ref--;
+		refs = pic ? READ_ONCE(pic->vf_ref) : 0;
+		if (refs > 0)
+			WRITE_ONCE(pic->vf_ref, refs - 1);
 		else {
 			if (pic)
 				avs2_print(dec, 0,
 					"%s, error pic (index %d) vf_ref is %d\n",
-					__func__, index, pic->vf_ref);
+					__func__, index, refs);
 			else
 				avs2_print(dec, 0,
 					"%s, error pic (index %d) is NULL\n",
@@ -4674,30 +4621,6 @@ static int vavs2_event_cb(int type, void *data, void *private_data)
 
 	return 0;
 }
-
-static struct avs2_frame_s *get_disp_pic(struct AVS2Decoder_s *dec)
-{
-	struct avs2_decoder *avs2_dec = &dec->avs2_dec;
-	struct avs2_frame_s *pic = NULL;
-	int32_t j;
-	int32_t pre_disp_count_min = 0x7fffffff;
-	for (j = 0; j < avs2_dec->ref_maxbuffer; j++) {
-		if (avs2_dec->fref[j]->to_prepare_disp &&
-			avs2_dec->fref[j]->to_prepare_disp <
-			pre_disp_count_min) {
-			pre_disp_count_min =
-				avs2_dec->fref[j]->to_prepare_disp;
-			pic = avs2_dec->fref[j];
-		}
-	}
-	if (pic)
-		pic->to_prepare_disp = 0;
-
-	return pic;
-
-}
-
-
 
 static void fill_frame_info(struct AVS2Decoder_s *dec,
 	struct avs2_frame_s *pic, unsigned int framesize, unsigned int pts)
@@ -4760,7 +4683,6 @@ static void fill_frame_info(struct AVS2Decoder_s *dec,
 static void set_vframe(struct AVS2Decoder_s *dec,
 	struct vframe_s *vf, struct avs2_frame_s *pic, u8 dummy)
 {
-	unsigned long flags;
 	int stream_offset;
 	unsigned int frame_size = 0;
 	int pts_discontinue;
@@ -4989,11 +4911,6 @@ static void set_vframe(struct AVS2Decoder_s *dec,
 		vf->pts_us64 = stream_offset;
 		vf->pts = 0;
 	}
-	if (!dummy) {
-		lock_buffer(dec, flags);
-		pic->vf_ref = 1;
-		unlock_buffer(dec, flags);
-	}
 	dec->vf_pre_count++;
 }
 
@@ -5018,79 +4935,81 @@ static inline void dec_update_gvs(struct AVS2Decoder_s *dec)
 static int avs2_prepare_display_buf(struct AVS2Decoder_s *dec)
 {
 #ifndef NO_DISPLAY
-	struct vframe_s *vf = NULL;
-	/*unsigned short slice_type;*/
-	struct avs2_frame_s *pic;
 	struct vdec_s *pvdec = hw_to_vdec(dec);
-	while (1) {
-		pic = get_disp_pic(dec);
-		if (pic == NULL)
-			break;
+	struct avs2_frame_s *pic;
+
+	while ((pic = avs2_next_display_pic(&dec->avs2_dec))) {
+		struct vframe_s *vf;
+		struct vdec_info tmp4x;
+		unsigned long flags;
+		int stream_offset;
 
 		if (force_disp_pic_index & 0x100) {
-			/*recycle directly*/
+			avs2_drop_display(pic);
 			continue;
 		}
 
 		if (pic->error_mark) {
 			avs2_print(dec, AVS2_DBG_BUFMGR_DETAIL,
 				"!!!error pic, skip\n");
+			avs2_drop_display(pic);
 			continue;
 		}
 
 		if (dec->start_decoding_flag != 0) {
-			if (dec->skip_PB_before_I &&
-				pic->slice_type != I_IMG) {
+			if (dec->skip_PB_before_I && pic->slice_type != I_IMG) {
 				avs2_print(dec, AVS2_DBG_BUFMGR_DETAIL,
 					"!!!slice type %d (not I) skip\n",
 					pic->slice_type);
+				avs2_drop_display(pic);
 				continue;
 			}
 			dec->skip_PB_before_I = 0;
 		}
 
-		if (kfifo_get(&dec->newframe_q, &vf) == 0) {
-			pr_err("fatal error, no available buffer slot.");
-			return -1;
+		if (!kfifo_get(&dec->newframe_q, &vf))
+			return -EAGAIN;
+
+		if (!vf) {
+			avs2_drop_display(pic);
+			continue;
 		}
 
-		if (vf) {
-			struct vdec_info tmp4x;
-			int stream_offset = pic->stream_offset;
-			set_vframe(dec, vf, pic, 0);
-			decoder_do_frame_check(pvdec, vf);
-			vdec_vframe_ready(pvdec, vf);
-			kfifo_put(&dec->display_q, (const struct vframe_s *)vf);
-			ATRACE_COUNTER(dec->pts_name, vf->pts);
-			ATRACE_COUNTER(dec->new_q_name, kfifo_len(&dec->newframe_q));
-			ATRACE_COUNTER(dec->disp_q_name, kfifo_len(&dec->display_q));
+		stream_offset = pic->stream_offset;
+		set_vframe(dec, vf, pic, 0);
+		lock_buffer(dec, flags);
+		avs2_hold_vframe(pic);
+		unlock_buffer(dec, flags);
 
-			dec_update_gvs(dec);
-			/*count info*/
-			vdec_count_info(dec->gvs, 0, stream_offset);
+		decoder_do_frame_check(pvdec, vf);
+		vdec_vframe_ready(pvdec, vf);
+		kfifo_put(&dec->display_q, (const struct vframe_s *)vf);
+		ATRACE_COUNTER(dec->pts_name, vf->pts);
+		ATRACE_COUNTER(dec->new_q_name, kfifo_len(&dec->newframe_q));
+		ATRACE_COUNTER(dec->disp_q_name, kfifo_len(&dec->display_q));
+
+		dec_update_gvs(dec);
+		vdec_count_info(dec->gvs, 0, stream_offset);
 		if (stream_offset) {
-			if (pic->slice_type == I_IMG) {
+			if (pic->slice_type == I_IMG)
 				dec->gvs->i_decoded_frames++;
-			} else if (pic->slice_type == P_IMG) {
+			else if (pic->slice_type == P_IMG)
 				dec->gvs->p_decoded_frames++;
-			} else if (pic->slice_type == B_IMG) {
+			else if (pic->slice_type == B_IMG)
 				dec->gvs->b_decoded_frames++;
-			}
 		}
-			memcpy(&tmp4x, dec->gvs, sizeof(struct vdec_info));
-			tmp4x.bit_depth_luma = bit_depth_luma;
-			tmp4x.bit_depth_chroma = bit_depth_chroma;
-			tmp4x.double_write_mode = pic->double_write_mode;
-			vdec_fill_vdec_frame(pvdec, &dec->vframe_qos, &tmp4x, vf, pic->hw_decode_time);
-			pvdec->vdec_fps_detec(pvdec->id);
-			if (without_display_mode == 0) {
-				vf_notify_receiver(dec->provider_name,
+		memcpy(&tmp4x, dec->gvs, sizeof(struct vdec_info));
+		tmp4x.bit_depth_luma = bit_depth_luma;
+		tmp4x.bit_depth_chroma = bit_depth_chroma;
+		tmp4x.double_write_mode = pic->double_write_mode;
+		vdec_fill_vdec_frame(pvdec, &dec->vframe_qos, &tmp4x, vf, pic->hw_decode_time);
+		pvdec->vdec_fps_detec(pvdec->id);
+		if (!without_display_mode)
+			vf_notify_receiver(dec->provider_name,
 				VFRAME_EVENT_PROVIDER_VFRAME_READY, NULL);
-			} else
-				vavs2_vf_put(vavs2_vf_get(dec), dec);
-		}
+		else
+			vavs2_vf_put(vavs2_vf_get(dec), dec);
 	}
-/*!NO_DISPLAY*/
 #endif
 	return 0;
 }
@@ -5146,14 +5065,52 @@ static void avs2_recycle_mmu_buf_tail(struct AVS2Decoder_s *dec)
 static void avs2_recycle_mmu_buf(struct AVS2Decoder_s *dec)
 {
 	if (dec->cur_fb_idx_mmu != INVALID_IDX) {
+		struct avs2_frame_s *pic = get_pic_by_index(dec, dec->cur_fb_idx_mmu);
+
 		decoder_mmu_box_free_idx(dec->mmu_box,
 			dec->cur_fb_idx_mmu);
+		if (pic)
+			pic->mmu_alloc_flag = 0;
 
 		dec->cur_fb_idx_mmu = INVALID_IDX;
 		dec->used_4k_num = -1;
 	}
 }
 #endif
+
+static void avs2_recycle_unused_buffers(struct AVS2Decoder_s *dec)
+{
+	struct avs2_decoder *avs2_dec = &dec->avs2_dec;
+	int i;
+
+	/* Double-write buffers are allocated for the life of the slots. */
+	for (i = 0; i < avs2_dec->ref_maxbuffer; i++) {
+		struct avs2_frame_s *pic = &avs2_dec->frm_pool[i];
+
+		if (!avs2_slot_free(pic))
+			continue;
+
+#ifdef AVS2_10B_MMU
+		if (pic->mmu_alloc_flag) {
+			decoder_mmu_box_free_idx(dec->mmu_box, pic->index);
+			pic->mmu_alloc_flag = 0;
+		}
+#ifdef DYNAMIC_ALLOC_HEAD
+		if (pic->header_adr) {
+			decoder_bmmu_box_free_idx(dec->bmmu_box,
+				HEADER_BUFFER_IDX(pic->index));
+			pic->header_adr = 0;
+		}
+#endif
+#endif
+#ifndef MV_USE_FIXED_BUF
+		if (pic->mpred_mv_wr_start_addr) {
+			decoder_bmmu_box_free_idx(dec->bmmu_box, MV_BUFFER_IDX(pic->index));
+			pic->mpred_mv_wr_start_addr = 0;
+		}
+#endif
+	}
+}
 
 static void dec_again_process(struct AVS2Decoder_s *dec)
 {
@@ -5849,67 +5806,26 @@ static irqreturn_t vavs2_isr_thread_fn(int irq, void *data)
 		}
 	}
 
-	if ((start_code == I_PICTURE_START_CODE)
+	if ((start_code == SEQUENCE_HEADER_CODE)
+		|| (start_code == I_PICTURE_START_CODE)
 		|| (start_code == PB_PICTURE_START_CODE)
 		|| (start_code == SEQUENCE_END_CODE)
 		|| (start_code == VIDEO_EDIT_CODE)) {
 		PRINT_LINE();
 
 		if (dec->avs2_dec.hc.cur_pic != NULL) {
-			int32_t ii;
 #ifdef AVS2_10B_MMU
 			avs2_recycle_mmu_buf_tail(dec);
 #endif
 			check_pic_error(dec, dec->avs2_dec.hc.cur_pic);
 			avs2_post_process(&dec->avs2_dec);
+			dec->avs2_dec.hc.cur_pic = NULL;
 
 			if (debug & AVS2_DBG_PRINT_PIC_LIST)
 				dump_pic_list(dec);
-
-			avs2_prepare_display_buf(dec);
-			dec->avs2_dec.hc.cur_pic = NULL;
-			for (ii = 0; ii < dec->avs2_dec.ref_maxbuffer;
-					ii++) {
-				if (dec->avs2_dec.fref[ii]->
-					bg_flag == 0 &&
-					dec->avs2_dec.fref[ii]->
-					is_output == -1 &&
-					dec->avs2_dec.fref[ii]->
-					mmu_alloc_flag &&
-					dec->avs2_dec.fref[ii]->
-					vf_ref == 0) {
-					struct avs2_frame_s *pic =
-						dec->avs2_dec.fref[ii];
-					if (dec->avs2_dec.fref[ii]->
-						refered_by_others == 0) {
-#ifdef AVS2_10B_MMU
-						dec->avs2_dec.fref[ii]->
-						mmu_alloc_flag = 0;
-						/*release_buffer_4k(
-						dec->avs2_dec.fref[ii]->index);*/
-						decoder_mmu_box_free_idx(dec->mmu_box,
-							dec->avs2_dec.fref[ii]->index);
-#ifdef DYNAMIC_ALLOC_HEAD
-						decoder_bmmu_box_free_idx(
-							dec->bmmu_box,
-							HEADER_BUFFER_IDX(pic->index));
-						pic->header_adr = 0;
-#endif
-#endif
-#ifndef MV_USE_FIXED_BUF
-						decoder_bmmu_box_free_idx(
-							dec->bmmu_box,
-							MV_BUFFER_IDX(pic->index));
-						pic->mpred_mv_wr_start_addr = 0;
-#endif
-					}
-					decoder_bmmu_box_free_idx(
-						dec->bmmu_box,
-						VF_BUFFER_IDX(pic->index));
-					dec->cma_alloc_addr = 0;
-				}
-			}
 		}
+		if (dec->pic_list_init_flag && start_code != SEQUENCE_HEADER_CODE)
+			avs2_prepare_display_buf(dec);
 	}
 
 	if ((dec_status == AVS2_HEAD_PIC_I_READY)
@@ -5928,16 +5844,6 @@ static irqreturn_t vavs2_isr_thread_fn(int irq, void *data)
 						dec->rpm_ptr[i + 3 - ii];
 			   }
 		}
-#ifdef SANITY_CHECK
-		if (dec->avs2_dec.param.p.num_of_ref_cur >
-			dec->avs2_dec.ref_maxbuffer) {
-			pr_info("Warning: Wrong num_of_ref_cur %d, force to %d\n",
-				dec->avs2_dec.param.p.num_of_ref_cur,
-				dec->avs2_dec.ref_maxbuffer);
-			dec->avs2_dec.param.p.num_of_ref_cur =
-				dec->avs2_dec.ref_maxbuffer;
-		}
-#endif
 		PRINT_LINE();
 
 		debug_buffer_mgr_more(dec);
@@ -6107,6 +6013,11 @@ static irqreturn_t vavs2_isr_thread_fn(int irq, void *data)
 #endif
 	PRINT_LINE();
 	avs2_prepare_header(&dec->avs2_dec, start_code);
+	if (dec->pic_list_init_flag) {
+		if (start_code == SEQUENCE_HEADER_CODE)
+			avs2_prepare_display_buf(dec);
+		avs2_recycle_unused_buffers(dec);
+	}
 
 	if (start_code == SEQUENCE_HEADER_CODE ||
 		start_code == VIDEO_EDIT_CODE ||
@@ -6118,24 +6029,29 @@ static irqreturn_t vavs2_isr_thread_fn(int irq, void *data)
 		WRITE_VREG(HEVC_DEC_STATUS_REG, AVS2_ACTION_DONE);
 	} else if (start_code == I_PICTURE_START_CODE ||
 		start_code == PB_PICTURE_START_CODE) {
-		ret = 0;
-		if (dec->pic_list_init_flag == 0) {
-			int32_t lcu_size_log2 =
-				log2i(dec->avs2_dec.param.p.lcu_size);
+		if (dec->avs2_dec.img.seq_header_indicate != 1) {
+			ret = -EINVAL;
+		} else {
+			ret = 0;
+			if (!dec->pic_list_init_flag) {
+				int32_t lcu_size_log2 = log2i(dec->avs2_dec.param.p.lcu_size);
 
-			avs2_init_global_buffers(&dec->avs2_dec);
-				/*avs2_dec->m_bg->index is
-				set to dec->used_buf_num - 1*/
-			init_pic_list(dec, lcu_size_log2);
-			init_pic_list_hw(dec);
+				ret = avs2_init_global_buffers(&dec->avs2_dec);
+				if (!ret) {
+					init_pic_list(dec, lcu_size_log2);
+					if (!dec->pic_list_init_flag)
+						ret = -ENOMEM;
+				}
+			}
+			if (!ret)
+				ret = avs2_process_header(&dec->avs2_dec);
 		}
-		ret = avs2_process_header(&dec->avs2_dec);
 		if (!dec->m_ins_flag)
 			dec->slice_idx++;
 
 		PRINT_LINE();
 #ifdef I_ONLY_SUPPORT
-		if ((start_code == PB_PICTURE_START_CODE) &&
+		if (ret >= 0 && start_code == PB_PICTURE_START_CODE &&
 			(dec->i_only & 0x2))
 			ret = -2;
 #endif
@@ -6186,11 +6102,15 @@ static irqreturn_t vavs2_isr_thread_fn(int irq, void *data)
 		if (ret < 0) {
 			avs2_print(dec, AVS2_DBG_BUFMGR,
 				"avs2_bufmgr_process=> %d, AVS2_10B_DISCARD_NAL\r\n",
-			 ret);
-			WRITE_VREG(HEVC_DEC_STATUS_REG, AVS2_10B_DISCARD_NAL);
-	#ifdef AVS2_10B_MMU
+				ret);
+#ifdef AVS2_10B_MMU
 			avs2_recycle_mmu_buf(dec);
-	#endif
+#endif
+			avs2_discard_picture(&dec->avs2_dec);
+			if (dec->pic_list_init_flag)
+				avs2_recycle_unused_buffers(dec);
+			dec->process_state = PROC_STATE_INIT;
+			WRITE_VREG(HEVC_DEC_STATUS_REG, AVS2_10B_DISCARD_NAL);
 			if (dec->m_ins_flag) {
 				dec->dec_result = DEC_RESULT_DONE;
 				amhevc_stop();
@@ -6227,6 +6147,8 @@ static irqreturn_t vavs2_isr_thread_fn(int irq, void *data)
 decode_slice:
 			PRINT_LINE();
 
+			if (!dec->avs2_dec.init_hw_flag)
+				init_pic_list_hw(dec);
 			config_mc_buffer(dec);
 			config_mcrcc_axi_hw(dec);
 			config_mpred_hw(dec);
@@ -6365,7 +6287,12 @@ static irqreturn_t vavs2_isr(int irq, void *data)
 			return IRQ_HANDLED;
 		}
 
-		if ((dec->pic_list_init_flag) &&
+		/* Headers can release slots by finishing a picture or rebasing the DPB. */
+		if (dec_status != AVS2_HEAD_PIC_I_READY &&
+			dec_status != AVS2_HEAD_PIC_PB_READY &&
+			dec_status != AVS2_HEAD_SEQ_READY &&
+			dec_status != AVS2_STARTCODE_SEARCH_DONE &&
+			dec->pic_list_init_flag &&
 			get_free_buf_count(dec) <= 0) {
 			/*
 			if (dec->wait_buf == 0)
@@ -7341,11 +7268,13 @@ static void avs2_work(struct work_struct *work)
 			"%s: end of stream\n",
 			__func__);
 		dec->eos = 1;
-		if ( dec->avs2_dec.hc.cur_pic != NULL) {
+		if (dec->avs2_dec.hc.cur_pic != NULL) {
 			check_pic_error(dec, dec->avs2_dec.hc.cur_pic);
 			avs2_post_process(&dec->avs2_dec);
-			avs2_prepare_display_buf(dec);
+			dec->avs2_dec.hc.cur_pic = NULL;
 		}
+		if (dec->pic_list_init_flag)
+			avs2_prepare_display_buf(dec);
 		vdec_vframe_dirty(hw_to_vdec(dec), dec->chunk);
 	} else if (dec->dec_result == DEC_RESULT_FORCE_EXIT) {
 		avs2_print(dec, PRINT_FLAG_VDEC_STATUS,

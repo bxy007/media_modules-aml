@@ -45,6 +45,10 @@
 #ifndef _GLOBAL_H_
 #define _GLOBAL_H_
 
+#ifdef __KERNEL__
+#include <asm/barrier.h>
+#endif
+
 /* #include <stdio.h>                              //!< for FILE */
 /* #include <stdlib.h> */
 
@@ -238,6 +242,10 @@ AVS2 S2
 #endif
 /* one more buffer for background when background_picture_output_flag is 0*/
 #define AVS2_MAX_BUFFER_NUM               (REF_MAXBUFFER + 1)
+#define AVS2_DOI_CYCLE                    256
+#define AVS2_INVALID_COI                  (-257)
+#define AVS2_INVALID_POI                  (-256)
+#define AVS2_MAX_RPS_OFFSET               63
 
 /* /////////////////Adaptive Loop Filter////////////////////////// */
 #define NUM_ALF_COEFF_CTX        1
@@ -748,7 +756,7 @@ struct avs2_frame_s {
 	int32_t imgtr_fwRefDistance;
 	int32_t refered_by_others;
 	int32_t is_output;
-	int32_t to_prepare_disp;
+	u32 to_prepare_disp;
 #if M3480_TEMPORAL_SCALABLE
 	/* temporal level setted in configure file */
 	int32_t temporal_id;
@@ -815,6 +823,47 @@ struct avs2_frame_s {
 	u32 hw_decode_time;
 	u32 frame_size; // For frame base mode
 };
+
+static inline bool avs2_slot_available_except_vframe(
+	const struct avs2_frame_s *pic)
+{
+	/* A completed output has published its pending display hold. */
+	if (smp_load_acquire(&pic->is_output) != -1)
+		return false;
+
+	/* Retirement clears the reference metadata before publishing the DOI. */
+	if (smp_load_acquire(&pic->imgcoi_ref) >= -AVS2_DOI_CYCLE)
+		return false;
+
+	/* A cleared display hold has already published any vframe reference. */
+	return pic->index >= 0 && !READ_ONCE(pic->bg_flag) &&
+		!smp_load_acquire(&pic->to_prepare_disp);
+}
+
+static inline bool avs2_slot_free(const struct avs2_frame_s *pic)
+{
+	return avs2_slot_available_except_vframe(pic) &&
+		READ_ONCE(pic->vf_ref) == 0;
+}
+
+static inline bool avs2_slot_vf_only(const struct avs2_frame_s *pic)
+{
+	return avs2_slot_available_except_vframe(pic) &&
+		READ_ONCE(pic->vf_ref) > 0;
+}
+
+/* The caller holds the buffer lock while installing or returning a vframe. */
+static inline void avs2_hold_vframe(struct avs2_frame_s *pic)
+{
+	WRITE_ONCE(pic->vf_ref, 1);
+	/* Publish vf_ref before releasing the pending display hold. */
+	smp_store_release(&pic->to_prepare_disp, 0);
+}
+
+static inline void avs2_drop_display(struct avs2_frame_s *pic)
+{
+	WRITE_ONCE(pic->to_prepare_disp, 0);
+}
 
 
 struct ImageParameters_s {
@@ -893,7 +942,7 @@ struct ImageParameters_s {
 	int32_t B_discard_flag;
 
 	/* B pictures */
-	uint32_t pic_distance;
+	int32_t pic_distance;
 
 	uint32_t coding_order;
 
@@ -1012,6 +1061,7 @@ struct pix_pos {
 
 
 struct STDOUT_DATA_s {
+	struct avs2_frame_s *frame;
 	int32_t type;
 	int32_t typeb;
 
@@ -1033,7 +1083,7 @@ int32_t background_picture_output_flag;/* Longfei.Wang@mediatek.com */
 #if RD160_FIX_BG
 int32_t picture_reorder_delay;
 #endif
-int8_t str_reference_list[128];  /* reference list information */
+char str_reference_list[128];  /* reference list information */
 };
 
 /**********************************************************************
@@ -1129,7 +1179,7 @@ struct Video_Com_data_s {
 	byte  ***background_ref;
 
 
-	int32_t  total_frames;
+	s64 total_frames;
 
 	/* mv_range, 20071009 */
 	int32_t  Min_V_MV;
@@ -1138,7 +1188,7 @@ struct Video_Com_data_s {
 	int32_t  Max_H_MV;
 	/* !< buffer for error message for exit with error(void) */
 	int8_t errortext[ET_SIZE];
-	int8_t str_list_reference[128];
+	char str_list_reference[128];
 
 
 };
@@ -1344,8 +1394,9 @@ int32_t temporal_id_exist_flag;
 int32_t gop_size;
 struct reference_management decod_RPS[MAXGOP];
 struct reference_management curr_RPS;
-int32_t last_output;
+s64 last_output;
 int32_t trtmp;
+struct avs2_frame_s *trtmp_ref;
 #if M3480_TEMPORAL_SCALABLE
 int32_t cur_layer;
 #endif
@@ -1375,11 +1426,10 @@ int32_t pre_dec_img_type;
 int32_t CurrentSceneModel;
 #endif
 
-int32_t curr_IDRcoi;
-int32_t curr_IDRtr;
-int32_t next_IDRtr;
-int32_t next_IDRcoi;
-int32_t end_SeqTr;
+s64 curr_IDRcoi;
+s64 curr_IDRtr;
+s64 next_IDRtr;
+s64 next_IDRcoi;
 
 #if MB_DQP
 int32_t lastQP;
@@ -1658,18 +1708,27 @@ struct avs2_decoder {
 	int32_t lcu_y_num;
 	int32_t lcu_total;
 	int32_t ref_maxbuffer;
-	int32_t to_prepare_disp_count;
+	u32 to_prepare_disp_count;
 	int8_t bufmgr_error_flag;
 #endif
 };
 
 
-extern void write_frame(struct avs2_decoder *avs2_dec, int32_t pos);
-extern void init_frame_t(struct avs2_frame_s *currfref);
-extern void report_frame(struct avs2_decoder *avs2_dec,
-	struct outdata_s *data, int32_t pos);
+static inline struct avs2_frame_s *avs2_frame_by_index(
+	struct avs2_decoder *dec, int index)
+{
+	struct avs2_frame_s *pic;
+
+	if (index < 0 || index >= AVS2_MAX_BUFFER_NUM || index > dec->ref_maxbuffer)
+		return NULL;
+
+	pic = &dec->frm_pool[index];
+	return READ_ONCE(pic->index) == index ? pic : NULL;
+}
 
 extern int avs2_post_process(struct avs2_decoder *avs2_dec);
+extern void avs2_discard_picture(struct avs2_decoder *avs2_dec);
+extern struct avs2_frame_s *avs2_next_display_pic(struct avs2_decoder *avs2_dec);
 extern void avs2_prepare_header(struct avs2_decoder *avs2_dec,
 	int32_t start_code);
 extern int32_t avs2_process_header(struct avs2_decoder *avs2_dec);
